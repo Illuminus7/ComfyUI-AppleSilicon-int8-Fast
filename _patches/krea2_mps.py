@@ -14,7 +14,15 @@ import sys
 
 import torch
 
-from .int8_linear_kernel_mps import shared_activation
+from .int8_linear_kernel_mps import (
+    ROWQ_MSL,
+    _int8_linear_from_q,
+    direct_int8_target,
+    fused_failed,
+    fused_ok,
+    quant_target,
+    shared_activation,
+)
 
 TAG = "[AppleSilicon-int8-Fast/krea2]"
 
@@ -24,6 +32,7 @@ _lib = None
 _MSL = r"""
 #include <metal_stdlib>
 using namespace metal;
+""" + ROWQ_MSL + r"""
 
 // out = x * rsqrt(mean(x^2) + eps) * (1 + w) [* (1 + scale[b]) + shift[b]], one threadgroup
 // per row; w is the RMSNorm's zero-centred scale, scale/shift the adaLN modulation rows
@@ -40,8 +49,8 @@ inline void norm_mod(const device T* x, device T* out, const device float* w, co
   ss = simd_sum(ss);
   if (lane == 0) red[sg] = ss;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  ss = 0.0f;
-  for (uint i = 0; i < (nt + 31) / 32; ++i) ss += red[i];
+  const uint nsg = (nt + 31) / 32;
+  ss = simd_sum((lane < nsg) ? red[lane] : 0.0f);
   const float r = rsqrt(ss / float(D) + eps);
   const ulong mb = ulong(row / rows_per_b) * mod_bstride;
   for (uint c = tid * 4; c < D; c += nt * 4) {
@@ -50,6 +59,126 @@ inline void norm_mod(const device T* x, device T* out, const device float* w, co
       v = v * (1.0f + float4(*(const device vec<T, 4>*)(scale + mb + c))) + float4(*(const device vec<T, 4>*)(shift + mb + c));
     *(device vec<T, 4>*)(out + ulong(row) * D + c) = vec<T, 4>(v);
   }
+}
+
+// Fused norm_mod + rotate + int8 quantize in one shader launch (saves re-reading out from DRAM).
+template <typename T, bool ROT, int NSG, int MAXG>
+inline void norm_mod_q_impl(const device T* x, device T* out, const device float* w, const device T* scale,
+                            const device T* shift, device char* q, device float* qscale,
+                            uint D, uint rows_per_b, uint mod_bstride, float eps, uint has_mod,
+                            uint row, uint sg, uint lane, threadgroup float* red) {
+  const device T* xr = x + ulong(row) * D;
+  device T* orow = out + ulong(row) * D;
+  q += ulong(row) * D;
+  const uint ng = D >> 8;
+  float ss = 0.0f;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    const uint off = (gi << 8) + lane * 8;
+    const device vec<T, 4>* xv = (const device vec<T, 4>*)(xr + off);
+    const float4 a = float4(xv[0]), b = float4(xv[1]);
+    ss += dot(a, a) + dot(b, b);
+  }
+  ss = simd_sum(ss);
+  if (lane == 0) red[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  ss = simd_sum((lane < NSG) ? red[lane] : 0.0f);
+  const float r = rsqrt(ss / float(D) + eps);
+  const ulong mb = ulong(row / rows_per_b) * mod_bstride;
+  float buf[MAXG][8];
+  float amax = 0.0f;
+  int cnt = 0;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    const uint off = (gi << 8) + lane * 8;
+    const device vec<T, 4>* xv = (const device vec<T, 4>*)(xr + off);
+    const device float4* wv = (const device float4*)(w + off);
+    float4 a = float4(xv[0]) * r * (1.0f + wv[0]);
+    float4 b = float4(xv[1]) * r * (1.0f + wv[1]);
+    if (has_mod) {
+      const device vec<T, 4>* sv = (const device vec<T, 4>*)(scale + mb + off);
+      const device vec<T, 4>* hv = (const device vec<T, 4>*)(shift + mb + off);
+      a = a * (1.0f + float4(sv[0])) + float4(hv[0]);
+      b = b * (1.0f + float4(sv[1])) + float4(hv[1]);
+    }
+    const vec<T, 4> a_t = vec<T, 4>(a), b_t = vec<T, 4>(b);
+    device vec<T, 4>* ov = (device vec<T, 4>*)(orow + off);
+    ov[0] = a_t; ov[1] = b_t;
+    a = float4(a_t); b = float4(b_t);
+    buf[cnt][0]=a.x; buf[cnt][1]=a.y; buf[cnt][2]=a.z; buf[cnt][3]=a.w;
+    buf[cnt][4]=b.x; buf[cnt][5]=b.y; buf[cnt][6]=b.z; buf[cnt][7]=b.w;
+    if (ROT) hadamard256_unscaled(buf[cnt]);
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 8; ++j) amax = max(amax, fabs(buf[cnt][j]));
+    ++cnt;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  rowq_buf_write<ROT, NSG, MAXG>(buf, q, qscale + row, D, amax, sg, lane, red);
+}
+
+// Single-pass register-buffered silu(g)*u + rotate + int8 quantize (skips 537 MB out alloc when WRITE_OUT=false).
+template <typename T, bool ROT, bool WRITE_OUT, int NSG, int MAXG>
+inline void silu_mul_q_impl(const device T* g, const device T* u, device T* out, device char* q,
+                            device float* qscale, uint D, uint row, uint sg, uint lane, threadgroup float* red) {
+  g += ulong(row) * D;
+  u += ulong(row) * D;
+  q += ulong(row) * D;
+  if (WRITE_OUT) out += ulong(row) * D;
+  float buf[MAXG][8];
+  float amax = 0.0f;
+  const uint ng = D >> 8;
+  int cnt = 0;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    const uint off = (gi << 8) + lane * 8;
+    const device vec<T, 4>* gv = (const device vec<T, 4>*)(g + off);
+    const device vec<T, 4>* uv = (const device vec<T, 4>*)(u + off);
+    const float4 g0 = float4(gv[0]), g1 = float4(gv[1]);
+    const vec<T, 4> a_t = vec<T, 4>(g0 / (1.0f + exp(-g0)) * float4(uv[0]));
+    const vec<T, 4> b_t = vec<T, 4>(g1 / (1.0f + exp(-g1)) * float4(uv[1]));
+    if (WRITE_OUT) {
+      device vec<T, 4>* ov = (device vec<T, 4>*)(out + off);
+      ov[0] = a_t; ov[1] = b_t;
+    }
+    const float4 a = float4(a_t), b = float4(b_t);
+    buf[cnt][0]=a.x; buf[cnt][1]=a.y; buf[cnt][2]=a.z; buf[cnt][3]=a.w;
+    buf[cnt][4]=b.x; buf[cnt][5]=b.y; buf[cnt][6]=b.z; buf[cnt][7]=b.w;
+    if (ROT) hadamard256_unscaled(buf[cnt]);
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 8; ++j) amax = max(amax, fabs(buf[cnt][j]));
+    ++cnt;
+  }
+  rowq_buf_write<ROT, NSG, MAXG>(buf, q, qscale + row, D, amax, sg, lane, red);
+}
+
+// Single-pass register-buffered y*sigmoid(g) + rotate + int8 quantize (for Krea2 attention output gate -> wo).
+template <typename T, bool ROT, bool WRITE_OUT, int NSG, int MAXG>
+inline void sigmoid_mul_q_impl(const device T* y, const device T* g, device T* out, device char* q,
+                               device float* qscale, uint D, uint row, uint sg, uint lane, threadgroup float* red) {
+  y += ulong(row) * D;
+  g += ulong(row) * D;
+  q += ulong(row) * D;
+  if (WRITE_OUT) out += ulong(row) * D;
+  float buf[MAXG][8];
+  float amax = 0.0f;
+  const uint ng = D >> 8;
+  int cnt = 0;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    const uint off = (gi << 8) + lane * 8;
+    const device vec<T, 4>* yv = (const device vec<T, 4>*)(y + off);
+    const device vec<T, 4>* gv = (const device vec<T, 4>*)(g + off);
+    const vec<T, 4> a_t = vec<T, 4>(float4(yv[0]) / (1.0f + exp(-float4(gv[0]))));
+    const vec<T, 4> b_t = vec<T, 4>(float4(yv[1]) / (1.0f + exp(-float4(gv[1]))));
+    if (WRITE_OUT) {
+      device vec<T, 4>* ov = (device vec<T, 4>*)(out + off);
+      ov[0] = a_t; ov[1] = b_t;
+    }
+    const float4 a = float4(a_t), b = float4(b_t);
+    buf[cnt][0]=a.x; buf[cnt][1]=a.y; buf[cnt][2]=a.z; buf[cnt][3]=a.w;
+    buf[cnt][4]=b.x; buf[cnt][5]=b.y; buf[cnt][6]=b.z; buf[cnt][7]=b.w;
+    if (ROT) hadamard256_unscaled(buf[cnt]);
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 8; ++j) amax = max(amax, fabs(buf[cnt][j]));
+    ++cnt;
+  }
+  rowq_buf_write<ROT, NSG, MAXG>(buf, q, qscale + row, D, amax, sg, lane, red);
 }
 
 // x: rows of H heads x 128 (row stride in_stride) -> out [B, H, L, 128], RMSNorm with
@@ -70,6 +199,33 @@ inline void qk_norm_rope(const device T* x, device T* out, const device float* w
   *(device vec<T, 4>*)(out + (ulong(b * H + h) * L + l) * 128 + lane * 4) = vec<T, 4>(v);
 }
 
+#define K2Q_ONE(NAME, IMPL, S, T, RS, ROT, OS, WOUT, NSG, MAXG) \
+kernel void NAME##_##NSG##_##S##_##RS##_##OS(const device T* a [[buffer(0)]], const device T* b [[buffer(1)]], \
+                                             device T* out [[buffer(2)]], device char* q [[buffer(3)]], \
+                                             device float* qs [[buffer(4)]], constant uint& D [[buffer(5)]], \
+                                             uint row [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+                                             uint lane [[thread_index_in_simdgroup]]) { \
+  threadgroup float red[NSG]; \
+  IMPL<T, ROT, WOUT, NSG, MAXG>(a, b, out, q, qs, D, row, sg, lane, red); \
+}
+#define K2NM_ONE(S, T, RS, ROT, NSG, MAXG) \
+kernel void norm_mod_q_##NSG##_##S##_##RS(const device T* x [[buffer(0)]], device T* out [[buffer(1)]], \
+                                          const device float* w [[buffer(2)]], const device T* scale [[buffer(3)]], \
+                                          const device T* shift [[buffer(4)]], device char* q [[buffer(5)]], \
+                                          device float* qs [[buffer(6)]], constant uint& D [[buffer(7)]], \
+                                          constant uint& rows_per_b [[buffer(8)]], constant uint& mod_bstride [[buffer(9)]], \
+                                          constant float& eps [[buffer(10)]], constant uint& has_mod [[buffer(11)]], \
+                                          uint row [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+                                          uint lane [[thread_index_in_simdgroup]]) { \
+  threadgroup float red[NSG]; \
+  norm_mod_q_impl<T, ROT, NSG, MAXG>(x, out, w, scale, shift, q, qs, D, rows_per_b, mod_bstride, eps, has_mod, row, sg, lane, red); \
+}
+#define K2Q_PAIR(NAME, IMPL, S, T, RS, ROT) \
+K2Q_ONE(NAME, IMPL, S, T, RS, ROT, n, false, 8, 4) \
+K2Q_ONE(NAME, IMPL, S, T, RS, ROT, o, true,  8, 4) \
+K2Q_ONE(NAME, IMPL, S, T, RS, ROT, n, false, 16, 4) \
+K2Q_ONE(NAME, IMPL, S, T, RS, ROT, o, true,  16, 4)
+
 #define KERNELS(S, T) \
 kernel void norm_mod_##S(const device T* x [[buffer(0)]], device T* out [[buffer(1)]], const device float* w [[buffer(2)]], \
                          const device T* scale [[buffer(3)]], const device T* shift [[buffer(4)]], constant uint& D [[buffer(5)]], \
@@ -81,6 +237,12 @@ kernel void norm_mod_##S(const device T* x [[buffer(0)]], device T* out [[buffer
   threadgroup float red[32]; \
   norm_mod<T>(x, out, w, scale, shift, D, rows_per_b, mod_bstride, eps, has_mod, row, tid, nt, sg, lane, red); \
 } \
+K2NM_ONE(S, T, r, true,  8, 4) K2NM_ONE(S, T, n, false, 8, 4) \
+K2NM_ONE(S, T, r, true, 16, 4) K2NM_ONE(S, T, n, false, 16, 4) \
+K2Q_PAIR(silu_mul_q, silu_mul_q_impl, S, T, r, true) \
+K2Q_PAIR(silu_mul_q, silu_mul_q_impl, S, T, n, false) \
+K2Q_PAIR(sigmoid_mul_q, sigmoid_mul_q_impl, S, T, r, true) \
+K2Q_PAIR(sigmoid_mul_q, sigmoid_mul_q_impl, S, T, n, false) \
 kernel void qk_norm_rope_##S(const device T* x [[buffer(0)]], device T* out [[buffer(1)]], const device float* w [[buffer(2)]], \
                              const device float* f [[buffer(3)]], constant uint& L [[buffer(4)]], constant uint& H [[buffer(5)]], \
                              constant uint& in_stride [[buffer(6)]], constant uint& f_bstride [[buffer(7)]], \
@@ -168,6 +330,66 @@ def _sigmoid_mul(y, g):
     return out
 
 
+def _norm_mod_q_run(x, norm, scale, shift, convrot):
+    """(norm_mod(x), (convrot, q, qscale)) in one pass; D a multiple of 256, at most 16384."""
+    D = x.shape[-1]
+    x = x.contiguous()
+    out = torch.empty_like(x)
+    w = norm.scale.to(device=x.device, dtype=torch.float32).contiguous()
+    rows = x.numel() // D
+    if scale is None:
+        scale = shift = x
+        rows_per_b, bstride, has_mod = rows, 0, 0
+    else:
+        rows_per_b, bstride, has_mod = rows // scale.shape[0], scale.stride(0), 1
+    q = torch.empty(rows, D, device=x.device, dtype=torch.int8)
+    qscale = torch.empty(rows, device=x.device, dtype=torch.float32)
+    nsg = 8 if D <= 8192 else 16
+    kname = f"norm_mod_q_{nsg}_{_SUFFIX[x.dtype]}_{'r' if convrot else 'n'}"
+    getattr(_lib, kname)(x, out, w, scale, shift, q, qscale, D, rows_per_b, bstride,
+                         float(norm.eps), has_mod, threads=(rows * nsg * 32, 1, 1), group_size=(nsg * 32, 1, 1))
+    return out, (convrot, q, qscale)
+
+
+def _norm_mod_q(x, norm, scale, shift, *linears):
+    """norm_mod(x) + pre-quantized (convrot, q, qscale) in one pass when any target linear runs int8."""
+    D = x.shape[-1]
+    if D <= 16384 and D % 256 == 0 and _q_ok():
+        convrot = quant_target(x, *linears)
+        if convrot is not None:
+            try:
+                return _norm_mod_q_run(x, norm, scale, shift, convrot)
+            except Exception as e:
+                fused_failed("Krea2 norm_mod_q", e)
+    return _norm_mod(x, norm, scale, shift), None
+
+
+def _silu_mul_q(g, u, convrot, write_out):
+    g, u = g.contiguous(), u.contiguous()
+    D = g.shape[-1]
+    rows = g.numel() // D
+    nsg = 8 if D <= 8192 else 16
+    q = torch.empty(rows, D, device=g.device, dtype=torch.int8)
+    qs = torch.empty(rows, device=g.device, dtype=torch.float32)
+    out = torch.empty_like(g) if write_out else g
+    kname = f"silu_mul_q_{nsg}_{_SUFFIX[g.dtype]}_{'r' if convrot else 'n'}_{'o' if write_out else 'n'}"
+    getattr(_lib, kname)(g, u, out, q, qs, D, threads=(rows * nsg * 32, 1, 1), group_size=(nsg * 32, 1, 1))
+    return (out if write_out else None), q, qs
+
+
+def _sigmoid_mul_q(y, g, convrot, write_out):
+    y, g = y.contiguous(), g.contiguous()
+    D = y.shape[-1]
+    rows = y.numel() // D
+    nsg = 8 if D <= 8192 else 16
+    q = torch.empty(rows, D, device=y.device, dtype=torch.int8)
+    qs = torch.empty(rows, device=y.device, dtype=torch.float32)
+    out = torch.empty_like(y) if write_out else y
+    kname = f"sigmoid_mul_q_{nsg}_{_SUFFIX[y.dtype]}_{'r' if convrot else 'n'}_{'o' if write_out else 'n'}"
+    getattr(_lib, kname)(y, g, out, q, qs, D, threads=(rows * nsg * 32, 1, 1), group_size=(nsg * 32, 1, 1))
+    return (out if write_out else None), q, qs
+
+
 def _silu_mul(g, u):
     out = torch.empty_like(g)
     _fn("silu_mul", g.dtype)(g.contiguous(), u.contiguous(), out, threads=(g.numel() // 4, 1, 1))
@@ -203,16 +425,63 @@ def _verify():
                       (_sigmoid_mul(y.to("mps", torch.bfloat16), gate.to("mps", torch.bfloat16)), y * torch.sigmoid(gate)),
                       (_silu_mul(gate.to("mps", torch.bfloat16), y.to("mps", torch.bfloat16)), torch.nn.functional.silu(gate) * y)):
         errs.append(((got.cpu().float() - want).norm() / want.norm()).item())
+    if not _verify_q(y, gate, x, s, b, norm, errs):
+        return False
     if not max(errs) < 0.01:
         print(f"{TAG} self-check mismatch (rel errs {[f'{e:.3g}' for e in errs]}); using the stock Krea2 forward.")
         return False
     return True
 
 
+def _verify_q(y, gate, x, s, b, norm, errs):
+    """The fused *_q kernels: each one's activation (as the plain kernel's, within tolerance),
+    its write-out and no-write-out variants agreeing, and, when the int8 kernel is available, their
+    int8 values and scales bit-equal to the separate rotq pass on that activation. A mismatch only
+    turns the fused paths off; the plain kernels checked above stay in use."""
+    from . import int8_linear_kernel_mps as I
+    ym, gm = y.to("mps", torch.bfloat16), gate.to("mps", torch.bfloat16)
+    xm, sm, bm = x.to("mps", torch.bfloat16), s.to("mps", torch.bfloat16), b.to("mps", torch.bfloat16)
+    quantize = I._int8_ready()
+    ok = True
+    for rot in (True, False):
+        cases = []
+        for fn, a1, a2, plain in ((_silu_mul_q, gm, ym, _silu_mul(gm, ym)), (_sigmoid_mul_q, ym, gm, _sigmoid_mul(ym, gm))):
+            o, q, qs = fn(a1, a2, rot, write_out=True)
+            _, q2, qs2 = fn(a1, a2, rot, write_out=False)
+            ok &= torch.equal(q, q2) and torch.equal(qs, qs2)
+            errs.append(((o.float() - plain.float()).norm() / plain.float().norm()).item())
+            cases.append((o, q, qs))
+        o, (_, q, qs) = _norm_mod_q_run(xm, norm, sm, bm, rot)
+        plain = _norm_mod(xm, norm, sm, bm)
+        errs.append(((o.float() - plain.float()).norm() / plain.float().norm()).item())
+        cases.append((o, q, qs))
+        if quantize:
+            for o, q, qs in cases:
+                qr, sr = I._quantize_activation(o.reshape(-1, o.shape[-1]).contiguous(), rot)
+                ok &= torch.equal(q, qr) and torch.equal(qs, sr)
+    if not ok:
+        print(f"{TAG} fused *_q kernel self-check mismatch; the norm/gating outputs are no longer pre-quantized.")
+        I._caps.mark_kernel_failed("krea2_q")
+    return True
+
+
+def _q_ok():
+    """The fused *_q paths are on: no fused int8 failure this session and the Krea2 *_q self-check
+    passed (it runs with the krea2 self-check, before any of these paths is reached)."""
+    from . import _caps
+    return fused_ok() and _caps._kernel_ready.get("krea2_q") is not False
+
+
 def _fast(x):
     from . import _caps
-    return (x.device.type == "mps" and x.dtype in _SUFFIX and x.shape[-1] % 4 == 0
-            and _caps.kernel_ready("krea2", _verify))
+    if not (x.device.type == "mps" and x.dtype in _SUFFIX and x.shape[-1] % 4 == 0):
+        return False
+    r = _caps._kernel_ready.get("krea2")
+    if r is True:
+        return True
+    if r is False:
+        return False
+    return _caps.kernel_ready("krea2", _verify)
 
 
 def _rmsnorm_forward(self, x):
@@ -226,6 +495,24 @@ def _swiglu_forward(self, x):
         return _orig["SwiGLU"](self, x)
     with shared_activation(x):
         g, u = self.gate(x), self.up(x)
+    D = g.shape[-1]
+    if D <= 16384 and D % 256 == 0 and g.shape == u.shape and g.dtype == u.dtype and _q_ok():
+        fused = None
+        try:
+            direct = direct_int8_target(g, self.down)
+            if direct is not None:
+                w, convrot = direct
+                _, q, qs = _silu_mul_q(g, u, convrot, write_out=False)
+                return _int8_linear_from_q(q, qs, w._qdata, w._params.scale, self.down.bias, g.shape[:-1], g.dtype)
+            convrot = quant_target(g, self.down)
+            if convrot is not None:
+                fused = _silu_mul_q(g, u, convrot, write_out=True), convrot
+        except Exception as e:
+            fused_failed("Krea2 SwiGLU", e)
+        if fused is not None:
+            (a, q, qs), convrot = fused
+            with shared_activation(a, (convrot, q, qs)):
+                return self.down(a)
     return self.down(_silu_mul(g, u))
 
 
@@ -244,6 +531,24 @@ def _attention_forward(self, x, freqs=None, mask=None, transformer_options={}):
         km.AttentionTensorContainer(q), km.AttentionTensorContainer(k), km.AttentionTensorContainer(v), self.heads,
         skip_reshape=True, enable_gqa=self.kvheads != self.heads, preferred_attention=self.comfy_attention,
         transformer_options=transformer_options)
+    D = out.shape[-1]
+    if D <= 16384 and D % 256 == 0 and out.shape == gate.shape and out.dtype == gate.dtype and _q_ok():
+        fused = None
+        try:
+            direct = direct_int8_target(out, self.wo)
+            if direct is not None:
+                w, convrot = direct
+                _, q8, qs = _sigmoid_mul_q(out, gate, convrot, write_out=False)
+                return _int8_linear_from_q(q8, qs, w._qdata, w._params.scale, self.wo.bias, out.shape[:-1], out.dtype)
+            convrot = quant_target(out, self.wo)
+            if convrot is not None:
+                fused = _sigmoid_mul_q(out, gate, convrot, write_out=True), convrot
+        except Exception as e:
+            fused_failed("Krea2 attention gate", e)
+        if fused is not None:
+            (a, q8, qs), convrot = fused
+            with shared_activation(a, (convrot, q8, qs)):
+                return self.wo(a)
     return self.wo(_sigmoid_mul(out, gate))
 
 
@@ -251,10 +556,16 @@ def _block_forward(self, x, vec, freqs, mask=None, timestep_zero_index=None, tra
     if timestep_zero_index is not None or not _fast(x):
         return _orig["SingleStreamBlock"](self, x, vec, freqs, mask, timestep_zero_index, transformer_options)
     prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
-    h = _norm_mod(x, self.prenorm, prescale, preshift)
-    x = _gated_add(x, pregate, self.attn(h, freqs, mask, transformer_options=transformer_options))
-    h = _norm_mod(x, self.postnorm, postscale, postshift)
-    return _gated_add(x, postgate, self.mlp(h))
+    attn_projs = tuple(p for n in ("wq", "wk", "wv", "gate") if (p := getattr(self.attn, n, None)) is not None)
+    h, q_attn = _norm_mod_q(x, self.prenorm, prescale, preshift, *attn_projs)
+    with shared_activation(h, q_attn):
+        attn_out = self.attn(h, freqs, mask, transformer_options=transformer_options)
+    x = _gated_add(x, pregate, attn_out)
+    mlp_projs = tuple(p for n in ("gate", "up") if (p := getattr(self.mlp, n, None)) is not None)
+    h, q_mlp = _norm_mod_q(x, self.postnorm, postscale, postshift, *mlp_projs)
+    with shared_activation(h, q_mlp):
+        mlp_out = self.mlp(h)
+    return _gated_add(x, postgate, mlp_out)
 
 
 def _last_forward(self, x, tvec):

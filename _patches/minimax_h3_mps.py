@@ -14,7 +14,15 @@ import sys
 
 import torch
 
-from .int8_linear_kernel_mps import ROWQ_MSL, quant_target, shared_activation
+from .int8_linear_kernel_mps import (
+    ROWQ_MSL,
+    _int8_linear_from_q,
+    direct_int8_target,
+    fused_failed,
+    fused_ok,
+    quant_target,
+    shared_activation,
+)
 
 TAG = "[AppleSilicon-int8-Fast/minimax_h3]"
 
@@ -26,6 +34,55 @@ _MSL = r"""
 #include <metal_stdlib>
 using namespace metal;
 """ + ROWQ_MSL + r"""
+
+// Single-pass register-buffered SwiGLU + rotate + int8 quantize for F <= 16384.
+// Rounds activation to T before Hadamard so (q, qs) is bit-exact with rotq(swiglu(x)).
+template <typename T, bool ROT, bool WRITE_OUT, int NSG, int MAXG>
+inline void swiglu_q1p_impl(const device T* x, device T* out, device char* q, device float* qs,
+                            uint F, uint row, uint sg, uint lane, threadgroup float* red) {
+  const device T* xg = x + ulong(row) * 2 * F;
+  const device T* xu = xg + F;
+  q += ulong(row) * F;
+  if (WRITE_OUT) out += ulong(row) * F;
+  float buf[MAXG][8];
+  float amax = 0.0f;
+  const uint ng = F >> 8;
+  int cnt = 0;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    const uint off = (gi << 8) + lane * 8;
+    const device vec<T, 4>* gv = (const device vec<T, 4>*)(xg + off);
+    const device vec<T, 4>* uv = (const device vec<T, 4>*)(xu + off);
+    const float4 g0 = float4(gv[0]), g1 = float4(gv[1]);
+    const vec<T, 4> a_t = vec<T, 4>(g0 / (1.0f + exp(-g0)) * float4(uv[0]));
+    const vec<T, 4> b_t = vec<T, 4>(g1 / (1.0f + exp(-g1)) * float4(uv[1]));
+    if (WRITE_OUT) {
+      device vec<T, 4>* ov = (device vec<T, 4>*)(out + off);
+      ov[0] = a_t; ov[1] = b_t;
+    }
+    const float4 a = float4(a_t), b = float4(b_t);
+    buf[cnt][0]=a.x; buf[cnt][1]=a.y; buf[cnt][2]=a.z; buf[cnt][3]=a.w;
+    buf[cnt][4]=b.x; buf[cnt][5]=b.y; buf[cnt][6]=b.z; buf[cnt][7]=b.w;
+    if (ROT) hadamard256_unscaled(buf[cnt]);
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 8; ++j) amax = max(amax, fabs(buf[cnt][j]));
+    ++cnt;
+  }
+  rowq_buf_write<ROT, NSG, MAXG>(buf, q, qs + row, F, amax, sg, lane, red);
+}
+
+#define SWIGLU1P_ONE(S, T, RS, ROT, OS, WOUT, NSG, MAXG) \
+kernel void swiglu_q1p_##NSG##_##S##_##RS##_##OS(const device T* x [[buffer(0)]], device T* out [[buffer(1)]], \
+                                                 device char* q [[buffer(2)]], device float* qs [[buffer(3)]], \
+                                                 constant uint& F [[buffer(4)]], uint row [[threadgroup_position_in_grid]], \
+                                                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
+  threadgroup float red[NSG]; \
+  swiglu_q1p_impl<T, ROT, WOUT, NSG, MAXG>(x, out, q, qs, F, row, sg, lane, red); \
+}
+#define SWIGLU1P_PAIR(S, T, RS, ROT) \
+SWIGLU1P_ONE(S, T, RS, ROT, n, false, 8, 4) \
+SWIGLU1P_ONE(S, T, RS, ROT, o, true,  8, 4) \
+SWIGLU1P_ONE(S, T, RS, ROT, n, false, 16, 4) \
+SWIGLU1P_ONE(S, T, RS, ROT, o, true,  16, 4)
 
 // In place on one head row of D = 32 * E elements (one simdgroup, E per lane): RMSNorm with
 // weight w, then split-half RoPE over the first rot dims with the [S, rot/2, 2, 2] table f:
@@ -83,7 +140,7 @@ kernel void swiglu_##S(const device T* x [[buffer(0)]], device T* out [[buffer(1
   const float4 g = float4(*(const device vec<T, 4>*)(x + r * 2 * F + c)); \
   *(device vec<T, 4>*)(out + e) = vec<T, 4>(g / (1.0f + exp(-g)) * float4(*(const device vec<T, 4>*)(x + r * 2 * F + F + c))); \
 } \
-/* swiglu one row per threadgroup, then the int8 quantization of it (rowq) */ \
+/* swiglu one row per threadgroup, then the int8 quantization of it (rowq fallback for F > 16384) */ \
 kernel void swiglu_q_##S(const device T* x [[buffer(0)]], device T* out [[buffer(1)]], device char* q [[buffer(2)]], \
                          device float* qs [[buffer(3)]], constant uint& F [[buffer(4)]], constant uint& rotate [[buffer(5)]], \
                          uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
@@ -96,7 +153,9 @@ kernel void swiglu_q_##S(const device T* x [[buffer(0)]], device T* out [[buffer
     *(device vec<T, 4>*)(out + r * F + c) = vec<T, 4>(g / (1.0f + exp(-g)) * float4(*(const device vec<T, 4>*)(x + r * 2 * F + F + c))); \
   } \
   rowq<T>(out + r * F, q + r * F, qs + row, F, rotate, sg, nt / 32, lane, red); \
-}
+} \
+SWIGLU1P_PAIR(S, T, r, true) \
+SWIGLU1P_PAIR(S, T, n, false)
 KERNELS(bf16, bfloat)
 KERNELS(f16, half)
 """
@@ -110,6 +169,11 @@ def _fn(name, dtype):
 
 def _ready():
     from . import _caps
+    r = _caps._kernel_ready.get("minimax_h3")
+    if r is True:
+        return True
+    if r is False:
+        return False
     return _caps.kernel_ready("minimax_h3", _verify)
 
 
@@ -159,16 +223,40 @@ def _swiglu_q(x, linear):
     F = x.shape[-1] // 2
     if x.shape[-1] % 2 or not (x.device.type == "mps" and x.dtype in _SUFFIX and x.is_contiguous()):
         return None
-    convrot = quant_target(x[..., :F], linear)
-    if convrot is None or not _ready():
+    if not (_ready() and _q_ok()):
         return None
+    convrot = quant_target(x[..., :F], linear)
+    if convrot is None:
+        return None
+    try:
+        return _swiglu_q_run(x, convrot, write_out=True)
+    except Exception as e:
+        fused_failed("MiniMax H3 SwiGLU", e)
+        return None
+
+
+def _swiglu_q_run(x, convrot, write_out):
+    """(swiglu(x) or None, (convrot, q, scale)): single pass for F <= 16384, else swiglu + rowq."""
+    F = x.shape[-1] // 2
     rows = x.numel() // (2 * F)
-    out = torch.empty(*x.shape[:-1], F, device=x.device, dtype=x.dtype)
     q = torch.empty(rows, F, device=x.device, dtype=torch.int8)
     scale = torch.empty(rows, device=x.device)
-    nt = min(1024, max(32, F // 4 // 32 * 32))
-    _fn("swiglu_q", x.dtype)(x, out, q, scale, F, int(convrot), threads=(rows * nt, 1, 1), group_size=(nt, 1, 1))
-    return out, (convrot, q, scale)
+    if F <= 16384:
+        out = torch.empty(*x.shape[:-1], F, device=x.device, dtype=x.dtype) if write_out else x
+        nsg = 8 if F <= 8192 else 16
+        kname = f"swiglu_q1p_{nsg}_{_SUFFIX[x.dtype]}_{'r' if convrot else 'n'}_{'o' if write_out else 'n'}"
+        getattr(_lib, kname)(x, out, q, scale, F, threads=(rows * nsg * 32, 1, 1), group_size=(nsg * 32, 1, 1))
+    else:
+        out = torch.empty(*x.shape[:-1], F, device=x.device, dtype=x.dtype)
+        nt = min(1024, max(32, F // 4 // 32 * 32))
+        _fn("swiglu_q", x.dtype)(x, out, q, scale, F, int(convrot), threads=(rows * nt, 1, 1), group_size=(nt, 1, 1))
+    return (out if write_out or F > 16384 else None), (convrot, q, scale)
+
+
+def _q_ok():
+    """No fused int8 failure this session and the swiglu_q self-check (run with the H3 one) passed."""
+    from . import _caps
+    return fused_ok() and _caps._kernel_ready.get("minimax_h3_q") is not False
 
 
 def _mlp_forward(self, x):
@@ -176,6 +264,18 @@ def _mlp_forward(self, x):
     kernel; otherwise the stock linear_input_act."""
     import comfy.ops
     h = self.fc1(x)
+    F = h.shape[-1] // 2
+    if (h.shape[-1] % 2 == 0 and h.device.type == "mps" and h.dtype in _SUFFIX and h.is_contiguous()
+            and F <= 16384 and F % 256 == 0):
+        try:
+            # _ready() first: it runs the self-checks _q_ok() reads
+            direct = direct_int8_target(h[..., :F], self.fc2) if _ready() and _q_ok() else None
+            if direct is not None:
+                w, convrot = direct
+                _, (_, q, scale) = _swiglu_q_run(h, convrot, write_out=False)
+                return _int8_linear_from_q(q, scale, w._qdata, w._params.scale, self.fc2.bias, h.shape[:-1], h.dtype)
+        except Exception as e:
+            fused_failed("MiniMax H3 MLP", e)
     fused = _swiglu_q(h, self.fc2)
     if fused is None:
         return comfy.ops.linear_input_act(self.fc2, h, "swiglu")
@@ -240,10 +340,41 @@ def _verify():
     _fn("swiglu", torch.bfloat16)(x.to("mps", torch.bfloat16), got, 64, threads=(9 * 16, 1, 1))
     want = _orig["swiglu"](x)
     errs.append(((got.cpu().float() - want).norm() / want.norm()).item())
+    _verify_q(g)
     if not max(errs) < 0.01:
         print(f"{TAG} self-check mismatch (rel errs {[f'{e:.3g}' for e in errs]}); using the stock H3 ops.")
         return False
     return True
+
+
+def _verify_q(g):
+    """swiglu_q (single pass for F <= 16384 with 8 or 16 simdgroups, swiglu + rowq above): its
+    activation equal to the swiglu shader's, the write-out and no-write-out variants agreeing,
+    and its int8 values and scales bit-equal to the separate rotq pass on that activation. A
+    mismatch turns off only the pre-quantized SwiGLU paths."""
+    from . import _caps
+    from . import int8_linear_kernel_mps as I
+    if not I._int8_ready():
+        return
+    ok = True
+    try:
+        for F in (256, 8448, 16640):
+            x = (torch.randn(3, 2 * F, generator=g) * 2).to("mps", torch.bfloat16)
+            plain = torch.empty(3, F, device="mps", dtype=torch.bfloat16)
+            _fn("swiglu", torch.bfloat16)(x, plain, F, threads=(3 * F // 4, 1, 1))
+            for rot in (True, False):
+                out, (_, q, s) = _swiglu_q_run(x, rot, write_out=True)
+                qr, sr = I._quantize_activation(plain, rot)
+                ok &= torch.equal(out, plain) and torch.equal(q, qr) and torch.equal(s, sr)
+                if F <= 16384:
+                    _, (_, q2, s2) = _swiglu_q_run(x, rot, write_out=False)
+                    ok &= torch.equal(q, q2) and torch.equal(s, s2)
+    except Exception as e:
+        print(f"{TAG} swiglu_q self-check raised ({e!r}).")
+        ok = False
+    if not ok:
+        print(f"{TAG} swiglu_q self-check mismatch; fc2's input is no longer pre-quantized.")
+        _caps.mark_kernel_failed("minimax_h3_q")
 
 
 def install():

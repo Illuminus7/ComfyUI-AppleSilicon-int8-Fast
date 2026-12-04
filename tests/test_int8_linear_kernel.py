@@ -265,6 +265,20 @@ def test_linear_input_act_wrapper_forwards_the_extended_signature(monkeypatch):
 
 
 @requires_mps
+@requires_mps
+def test_pre_quant_scale_and_tiled_weights_take_comfys_forward(monkeypatch):
+    """The kernel skips comfy's Linear.forward, which applies AWQ pre_quant_scale, and reads
+    row-major codes: a layer with either feature must fall back to comfy."""
+    import dataclasses
+    monkeypatch.setattr(patch, "_int8_ready", lambda: True)
+    x = torch.randn(8, 256, dtype=torch.bfloat16, device="mps")
+    qw = _qweight()
+    assert patch._kernel_params(_layer(qw), x) is not None
+    assert patch._kernel_params(_layer(qw, pre_quant_scale=torch.ones(256, device="mps")), x) is None
+    qw._params = dataclasses.replace(qw._params, tiled=True)
+    assert patch._kernel_params(_layer(qw), x) is None
+
+
 def test_force_cast_weights_does_not_disqualify_the_kernel(monkeypatch):
     """comfy_force_cast_weights does not push a layer off the kernel route (#26).
 

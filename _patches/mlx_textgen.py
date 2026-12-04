@@ -6,6 +6,7 @@ ever sees text, so correctness never depends on cross-tokenizer vocab alignment.
 `_ROUTES` for the encoders routed; anything else falls through to the eager generate.
 """
 
+import gc
 import sys
 
 import torch
@@ -140,6 +141,65 @@ def _clip_generate(self, tokens, do_sample=True, max_length=256, temperature=1.0
     return orig()
 
 
+def _loaded():
+    return bool(_mlx_qwen3vl._MODELS or _mlx_gemma3._MODELS)
+
+
+def release(reason):
+    """Drop the cached MLX models and MLX's buffer cache. They live in MLX's own Metal
+    allocator, so ComfyUI's model management can neither see nor unload them."""
+    if not _loaded():
+        return False
+    names = list(_mlx_qwen3vl._MODELS) + list(_mlx_gemma3._MODELS)
+    _mlx_qwen3vl._MODELS.clear()
+    _mlx_gemma3._MODELS.clear()
+    gc.collect()
+    try:
+        import mlx.core as mx
+        clear = getattr(mx, "clear_cache", None) or mx.metal.clear_cache
+        clear()
+    except Exception:
+        pass
+    print(f"{TAG} released MLX text-generation model(s) {', '.join(names)} ({reason}).", flush=True)
+    return True
+
+
+def _wrap_unload_all(orig):
+    """/free and the unload-models button end in unload_all_models: release MLX there too."""
+    def unload_all_models(*args, **kwargs):
+        try:
+            release("models unloaded")
+        except Exception as e:
+            print(f"{TAG} could not release MLX models ({e!r}).", flush=True)
+        return orig(*args, **kwargs)
+    unload_all_models._asfp8_mlx_wrapped = True
+    return unload_all_models
+
+
+def _wrap_free_memory(mm, orig):
+    """Before ComfyUI frees memory for a load, release MLX if free memory is short of it."""
+    def free_memory(memory_required, device, *args, **kwargs):
+        try:
+            if _loaded() and device is not None and mm.get_free_memory(device) < memory_required:
+                release("ComfyUI needs the memory")
+        except Exception as e:
+            print(f"{TAG} could not release MLX models ({e!r}).", flush=True)
+        return orig(memory_required, device, *args, **kwargs)
+    free_memory._asfp8_mlx_wrapped = True
+    return free_memory
+
+
+def _hook_memory_management():
+    try:
+        import comfy.model_management as mm
+    except ImportError:
+        return
+    if callable(getattr(mm, "unload_all_models", None)) and not getattr(mm.unload_all_models, "_asfp8_mlx_wrapped", False):
+        mm.unload_all_models = _wrap_unload_all(mm.unload_all_models)
+    if callable(getattr(mm, "free_memory", None)) and not getattr(mm.free_memory, "_asfp8_mlx_wrapped", False):
+        mm.free_memory = _wrap_free_memory(mm, mm.free_memory)
+
+
 def install():
     global _orig, _installed
     if _installed:
@@ -159,10 +219,13 @@ def install():
 
     _orig = sd.CLIP.generate
     sd.CLIP.generate = _clip_generate
+    _hook_memory_management()
     _installed = True
     routes = []
     if _mlx_qwen3vl.available():
         routes.append(f"qwen3vl_4b -> {_mlx_qwen3vl.repo_id()}")
     if _mlx_gemma3.available():
         routes.append(f"gemma3_12b -> {_mlx_gemma3.repo_id()}")
-    print(f"{TAG} TextGenerate routed through MLX on Apple Silicon ({'; '.join(routes)}).")
+    print(f"{TAG} TextGenerate routed through MLX on Apple Silicon ({'; '.join(routes)}); "
+          "these are separate 4-bit models fetched from Hugging Face on first use "
+          "(ASFP8_DISABLE_MLX_TEXTGEN=1 to turn off).")

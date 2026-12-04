@@ -109,6 +109,9 @@ def install():
     except Exception:
         return
     _orig_forward = RMS_norm.forward
+    from . import _upstream
+    if not _upstream.allow("comfy.ldm.wan.vae:RMS_norm.forward", RMS_norm.forward, TAG):
+        return
     RMS_norm.forward = _forward
     _installed = True
     print(f"{TAG} Wan VAE channel RMS_norm fused on MPS (self-check on first use).")

@@ -326,9 +326,13 @@ def _norm_modulate(s, norm, scale, shift):
 
 def _diffusion_block_forward(self, x, latent_context, modulation):
     import comfy.ldm.lightricks.vae.na_diffusion_decoder as nd
+    import comfy.ops
 
+    # as upstream (4d988b64): cast the table to the modulation dtype/device, so a VAE Compute
+    # Dtype that differs from the stored weights does not promote scale/shift to fp32
+    table = comfy.ops.cast_to_input(self.scale_shift_table, modulation[0], copy=False)
     scale_msa, shift_msa, _, scale_mlp, shift_mlp, _, _ = [
-        modulation[i] + self.scale_shift_table[i].view(1, 1, 1, 1, -1) for i in range(nd.AdaLNZero.NUM_CHUNKS)
+        modulation[i] + table[i].view(1, 1, 1, 1, -1) for i in range(nd.AdaLNZero.NUM_CHUNKS)
     ]
     chunk = max(1, nd.MLP_TOKEN_CHUNK // max(x.shape[2] * x.shape[3], 1))
     for t0 in range(0, x.shape[1], chunk):
@@ -399,12 +403,16 @@ def install():
         import comfy.ldm.lightricks.vae.na_diffusion_decoder as nd
     except Exception:
         return
-    _orig["attention"] = lm.CrossAttention.forward
-    _orig["na_attention"] = nd.NeighborhoodAttention3D.forward
-    lm.CrossAttention.forward = _attention_forward
-    nd.NeighborhoodAttention3D.forward = _na_attention_forward
-    nd.SwiGLU.forward = _swiglu_forward
-    nd.DiffusionNABlock.forward = _diffusion_block_forward
+    from . import _upstream
+    na = "comfy.ldm.lightricks.vae.na_diffusion_decoder"
+    for name, cls, key, fn in (
+            ("attention", lm.CrossAttention, "comfy.ldm.lightricks.model:CrossAttention.forward", _attention_forward),
+            ("na_attention", nd.NeighborhoodAttention3D, f"{na}:NeighborhoodAttention3D.forward", _na_attention_forward),
+            ("swiglu", nd.SwiGLU, f"{na}:SwiGLU.forward", _swiglu_forward),
+            ("diffusion_block", nd.DiffusionNABlock, f"{na}:DiffusionNABlock.forward", _diffusion_block_forward)):
+        _orig[name] = cls.forward
+        if _upstream.allow(key, cls.forward, TAG):
+            cls.forward = fn
     _installed = True
     print(f"{TAG} LTX-2.x attention q/k RMSNorm + RoPE and the diffusion VAE decoder's norm/RoPE/SwiGLU "
           f"fused on MPS (self-check on first use).")

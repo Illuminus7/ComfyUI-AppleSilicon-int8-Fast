@@ -18,16 +18,16 @@ kernel void apply_rope_fused(
     device const @T@*   x    [[buffer(0)]],
     device const float* fr   [[buffer(1)]],
     device       @T@*   out  [[buffer(2)]],
-    device const int*   meta [[buffer(3)]],
+    constant long*      meta [[buffer(3)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
     uint  lid   [[thread_index_in_threadgroup]])
 {
-    const int  D     = meta[0];
-    const int  halfD = meta[1];
-    const int  L     = meta[2];
+    const int  D     = int(meta[0]);
+    const int  halfD = int(meta[1]);
+    const int  L     = int(meta[2]);
     const uint ny    = uint(meta[3]);
     const uint rows  = uint(meta[4]);
-    const int  split = meta[5];
+    const int  split = int(meta[5]);
     const uint row = tgpig.z * ny + tgpig.y;
     if (row >= rows) return;
     const ulong xbase = ulong(row) * ulong(D);
@@ -52,7 +52,6 @@ _MSL_T = {torch.float16: "half", torch.bfloat16: "bfloat", torch.float32: "float
 _TG = 256
 _NY = 32768
 _libs: dict[str, object] = {}
-_meta_cache: dict[tuple, torch.Tensor] = {}
 _warned = False
 
 # per-call backend trace; the tests read its tail
@@ -80,15 +79,6 @@ def _get_lib(dtype):
         lib = torch.mps.compile_shader(_MSL.replace("@T@", t))
         _libs[t] = lib
     return lib
-
-
-def _meta(D, halfD, L, ny, rows, split, device):
-    key = (D, halfD, L, ny, rows, split, str(device))
-    t = _meta_cache.get(key)
-    if t is None:
-        t = torch.tensor([D, halfD, L, ny, rows, split], dtype=torch.int32, device=device)
-        _meta_cache[key] = t
-    return t
 
 
 def _reference_interleaved(x, freqs_cis):
@@ -142,7 +132,8 @@ def _launch(x, fr, D, halfD, L, split):
     ny = min(rows, _NY)
     nz = (rows + ny - 1) // ny
     out = torch.empty_like(xc)
-    meta = _meta(D, halfD, L, ny, rows, split, x.device)
+    # bound by value (setBytes): no per-shape device buffer to allocate or cache
+    meta = [int(D), int(halfD), int(L), int(ny), int(rows), int(split)]
     _get_lib(x.dtype).apply_rope_fused(
         xc, fr, out, meta, threads=(_TG, ny, nz), group_size=(_TG, 1, 1))
     return out.view_as(x)

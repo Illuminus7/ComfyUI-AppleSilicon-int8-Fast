@@ -97,6 +97,38 @@ def test_krea2_block_fast_path_matches_stock(comfy):
 
 
 @requires_mps
+@pytest.mark.parametrize("B,tzi", [(1, 64), (2, 64), (2, 0), (2, 96)])
+def test_krea2_edit_mode_block_matches_stock(comfy, B, tzi):
+    """Edit mode (reference latents, timestep_zero_index set): image tokens take the first B
+    modulation rows, reference tokens the last B; the fused path must match stock."""
+    from _patches import krea2_mps as K
+    import comfy.ldm.krea2.model as km
+    import comfy.ops
+    from comfy.ldm.flux.layers import EmbedND
+    if not K._orig:
+        K._orig.update({c.__name__: c.forward for c in (km.RMSNorm, km.SwiGLU, km.Attention, km.SingleStreamBlock, km.LastLayer)})
+    torch.manual_seed(1)
+    blk = km.SingleStreamBlock(512, 4, 4, False, 2, operations=comfy.ops.disable_weight_init)
+    for p in blk.parameters():
+        p.data.normal_(0, 0.05)
+    blk = blk.to("mps", torch.bfloat16)
+    x = torch.randn(B, 96, 512, device="mps", dtype=torch.bfloat16)
+    vec = torch.randn(2 * B, 1, 6 * 512, device="mps", dtype=torch.bfloat16) * 0.3
+    freqs = EmbedND(dim=128, theta=1000, axes_dim=[56, 36, 36])(torch.rand(B, 96, 3, device="mps") * 10)
+    with torch.inference_mode():
+        stock = K._orig["SingleStreamBlock"](blk, x.clone(), vec, freqs, timestep_zero_index=tzi).float()
+        calls = []
+        orig = K._orig["SingleStreamBlock"]
+        K._orig["SingleStreamBlock"] = lambda *a, **k: calls.append(1) or orig(*a, **k)
+        try:
+            fast = K._block_forward(blk, x.clone(), vec, freqs, timestep_zero_index=tzi).float()
+        finally:
+            K._orig["SingleStreamBlock"] = orig
+    assert not calls, "edit mode fell back to the stock block"
+    assert ((fast - stock).norm() / stock.norm()).item() < 0.01
+
+
+@requires_mps
 def test_single_frame_conv3d_matches_stock(comfy):
     """Includes comfy's causal_zero slice: a strided weight view at a storage offset, with
     3 output channels, which MPS conv2d gets wrong unless made contiguous."""

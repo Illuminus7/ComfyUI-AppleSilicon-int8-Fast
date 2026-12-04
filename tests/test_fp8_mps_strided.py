@@ -80,3 +80,23 @@ def test_non_fp8_reshape_unaffected():
     fs.install()
     y = torch.randn(4, 4, device="mps")
     assert tuple(y.t().reshape(16).shape) == (16,)           # ordinary path still works
+
+
+@requires_mps
+def test_install_wraps_only_dtypes_that_still_fail(monkeypatch):
+    """The probe decides which dtypes get the CPU bounce; a native dtype pays nothing."""
+    monkeypatch.setattr(fs, "_installed", False)
+    for name in fs._METHODS:
+        monkeypatch.setattr(torch.Tensor, name, getattr(torch.Tensor, name))
+    monkeypatch.setattr(fs, "_needs_fallback", lambda d: False)
+    before = torch.Tensor.reshape
+    fs.install()
+    assert torch.Tensor.reshape is before                     # nothing failing: no wrapper
+
+    monkeypatch.setattr(fs, "_installed", False)
+    monkeypatch.setattr(fs, "_needs_fallback", lambda d: d == torch.float8_e5m2)
+    fs.install()
+    assert torch.Tensor.reshape is not before
+    assert torch.Tensor.reshape.__closure__ is not None
+    cells = [c.cell_contents for c in torch.Tensor.reshape.__closure__]
+    assert (torch.float8_e5m2,) in cells

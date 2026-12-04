@@ -8,3 +8,5 @@ __pycache__/
 .omc/
 .serena/
 
+# comfy node pack output
+node.zip

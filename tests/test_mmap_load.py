@@ -143,6 +143,52 @@ def test_weight_changed_on_mps_is_copied_back_with_its_new_values(tmp_path):
 
 
 @requires_mps
+def test_sparse_write_the_sample_misses_is_still_copied_back(tmp_path):
+    """One changed value away from every sampled position: the checksum catches it."""
+    src = torch.randn(300, 1000)
+    sd = _mapped(tmp_path, {"w": src})
+    on_mps = sd["w"].to("mps")
+    stride = max(1, src.numel() // mmap_load_mps._SAMPLES)
+    on_mps.view(-1)[stride // 2] += 1.0                     # between two sampled elements
+
+    back = on_mps.to("cpu")
+
+    assert mmap_load_mps.stats["returned_tensors"] == 0
+    want = src.clone()
+    want.view(-1)[stride // 2] += 1.0
+    assert torch.equal(back, want)
+
+
+@requires_mps
+@pytest.mark.parametrize("numel", [1, 3, 5000, (1 << 14) * 3 + 7])
+def test_checksum_sees_changes_and_moves(numel):
+    t = torch.randint(-1000, 1000, (numel,), dtype=torch.int16, device="mps").to(torch.bfloat16)
+    base = mmap_load_mps._checksum(t)
+    assert mmap_load_mps._checksum(t.clone()) == base
+    changed = t.clone()
+    changed[-1] += 4096                                     # exact in bf16 at these magnitudes
+    assert mmap_load_mps._checksum(changed) != base
+    if numel > (1 << 14) * 2:
+        swapped = t.clone()
+        a, b = 0, (1 << 14) * 2                               # two values in different chunks
+        swapped[a], swapped[b] = t[b], t[a]
+        if t[a] != t[b]:
+            assert mmap_load_mps._checksum(swapped) != base
+
+
+@requires_mps
+def test_no_file_descriptor_stays_open_after_a_move(tmp_path):
+    import os
+    before = set(os.listdir("/dev/fd"))
+    sd = _mapped(tmp_path, {"w": torch.randn(300, 1000)})
+    sd["w"].to("mps")
+    assert mmap_load_mps.stats["fast_tensors"] == 1
+    opened = {fd for fd in set(os.listdir("/dev/fd")) - before
+              if os.path.realpath(f"/dev/fd/{fd}").endswith("model.safetensors")}
+    assert not opened
+
+
+@requires_mps
 def test_mapped_tensor_is_handed_back_only_once(tmp_path):
     """The caller may write to what it got, so a second request gets its own copy."""
     src = torch.randn(300, 1000)

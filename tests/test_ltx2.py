@@ -128,3 +128,21 @@ def test_decoder_diffusion_block_and_swiglu_match_stock(L):
         assert _err(out, ref) < 0.01
         sl = torch.randn(1, 3, 5, 6, 128, generator=g).to("mps", torch.bfloat16)
         assert _err(L._swiglu_forward(blk.mlp, sl), L._orig["swiglu"](blk.mlp, sl)) < 0.01
+
+
+@requires_mps
+def test_decoder_diffusion_block_casts_table_like_stock(L):
+    """VAE Compute Dtype can leave scale_shift_table in another dtype than the modulation:
+    the table is cast to it, as upstream does, instead of promoting scale/shift to fp32."""
+    import comfy.ldm.lightricks.vae.na_diffusion_decoder as nd
+    blk = _init(nd.DiffusionNABlock(128, (3, 5, 5), context_channels=128), 11)
+    blk.scale_shift_table.data = blk.scale_shift_table.data.float()
+    g = torch.Generator().manual_seed(12)
+    x = torch.randn(1, 3, 5, 6, 128, generator=g).to("mps", torch.bfloat16)
+    ctx = torch.randn(1, 3, 5, 6, 128, generator=g).to("mps", torch.bfloat16)
+    mod = tuple(torch.randn(1, 1, 1, 1, 128, generator=g).to("mps", torch.bfloat16) * 0.1 for _ in range(7))
+    with torch.inference_mode():
+        ref = L._orig["diffusion_block"](blk, x.clone(), ctx, mod)
+        out = L._diffusion_block_forward(blk, x.clone(), ctx, mod)
+    assert out.dtype == ref.dtype == torch.bfloat16
+    assert _err(out, ref) < 0.01

@@ -114,6 +114,16 @@ inline void mod_scale_shift(device T* h, const device float* scale, const device
   *(device vec<T, 4>*)(h + e) = vec<T, 4>(v * (1.0f + *(const device float4*)(scale + c)) + *(const device float4*)(shift + c));
 }
 
+// the same with a mod row per token (masked denoise): row r of the segment reads table row idx[r]
+template <typename T>
+inline void mod_scale_shift_idx(device T* h, const device float* scale, const device float* shift,
+                                const device int* idx, uint D, uint i) {
+  const uint e = i * 4, c = e % D;
+  const ulong o = ulong(idx[e / D]) * D + c;
+  const float4 v = float4(*(device vec<T, 4>*)(h + e));
+  *(device vec<T, 4>*)(h + e) = vec<T, 4>(v * (1.0f + *(const device float4*)(scale + o)) + *(const device float4*)(shift + o));
+}
+
 #define KERNELS(S, T) \
 /* q/k: [B, S, H, D] with strides P = {sb, ss, sh}; table batch stride P[3] (0 when shared) */ \
 kernel void rms_rope_##S(device T* q [[buffer(0)]], device T* k [[buffer(1)]], const device T* f [[buffer(2)]], \
@@ -132,6 +142,11 @@ kernel void mod_scale_shift_##S(device T* h [[buffer(0)]], const device float* s
                                 const device float* shift [[buffer(2)]], constant uint& D [[buffer(3)]], \
                                 uint i [[thread_position_in_grid]]) { \
   mod_scale_shift<T>(h, scale, shift, D, i); \
+} \
+kernel void mod_scale_shift_idx_##S(device T* h [[buffer(0)]], const device float* scale [[buffer(1)]], \
+                                    const device float* shift [[buffer(2)]], const device int* idx [[buffer(3)]], \
+                                    constant uint& D [[buffer(4)]], uint i [[thread_position_in_grid]]) { \
+  mod_scale_shift_idx<T>(h, scale, shift, idx, D, i); \
 } \
 /* out[r, c] = silu(x[r, c]) * x[r, F + c] */ \
 kernel void swiglu_##S(const device T* x [[buffer(0)]], device T* out [[buffer(1)]], constant uint& F [[buffer(2)]], \
@@ -206,14 +221,29 @@ def _rms_rope_split_half_(q, k, freqs_cis, q_scale, k_scale=None, epsilon=1e-6, 
 
 
 def _mod_scale_shift(h, shift, scale, segments):
-    if not (h.device.type == "mps" and h.dtype in _SUFFIX and h.is_contiguous() and h.shape[-1] % 4 == 0
-            and all(isinstance(row, int) for _, _, row in segments) and _ready()):
-        return _orig["_mod_scale_shift"](h, shift, scale, segments)
+    """Stock _mod_scale_shift on the shader. A segment's mod row is an int, or (masked denoise)
+    a per-token LongTensor of rows, gathered in the kernel; anything else runs that one
+    segment the stock way, so one odd segment no longer sends every segment to stock."""
     D = h.shape[-1]
-    fn = _fn("mod_scale_shift", h.dtype)
+    if not (h.device.type == "mps" and h.dtype in _SUFFIX and h.is_contiguous() and D % 4 == 0
+            and scale.dim() == 2 and shift.dim() == 2 and scale.shape[-1] == D and shift.shape[-1] == D
+            and _ready()):
+        return _orig["_mod_scale_shift"](h, shift, scale, segments)
+    # the tables are a few rows (timesteps x modalities): one fp32 copy per call, sliced per segment
+    sc = scale.to(device=h.device, dtype=torch.float32).contiguous()
+    sh = shift.to(device=h.device, dtype=torch.float32).contiguous()
+    rows = h.view(-1, D)
     for a, b, row in segments:
-        if b > a:
-            fn(h[a:b], scale[row].float().contiguous(), shift[row].float().contiguous(), D, threads=((b - a) * D // 4, 1, 1))
+        if b <= a:
+            continue
+        if isinstance(row, int):
+            _fn("mod_scale_shift", h.dtype)(rows[a:b], sc[row], sh[row], D, threads=((b - a) * D // 4, 1, 1))
+        elif (isinstance(row, torch.Tensor) and row.dim() == 1 and row.numel() == b - a
+              and not row.is_floating_point()):
+            idx = row.to(device=h.device, dtype=torch.int32).contiguous()
+            _fn("mod_scale_shift_idx", h.dtype)(rows[a:b], sc, sh, idx, D, threads=((b - a) * D // 4, 1, 1))
+        else:
+            _orig["_mod_scale_shift"](h, shift, scale, [(a, b, row)])
     return h
 
 
@@ -335,6 +365,13 @@ def _verify():
     for a, b, row in segs:
         _fn("mod_scale_shift", torch.bfloat16)(got[a:b], sc[row].to("mps"), sh[row].to("mps"), 256, threads=((b - a) * 64, 1, 1))
     errs.append(((got.cpu().float() - want).norm() / want.norm()).item())
+    # per-token rows (masked denoise): the gather variant
+    idx = torch.tensor([2, 0, 1] * 10)
+    want = _orig["_mod_scale_shift"](h.clone(), sh, sc, [(0, 30, idx)])
+    got = h.to("mps", torch.bfloat16)
+    _fn("mod_scale_shift_idx", torch.bfloat16)(got, sc.to("mps"), sh.to("mps"), idx.to("mps", torch.int32), 256,
+                                                threads=(30 * 64, 1, 1))
+    errs.append(((got.cpu().float() - want).norm() / want.norm()).item())
     x = torch.randn(9, 2 * 64, generator=g)
     got = torch.empty(9, 64, device="mps", dtype=torch.bfloat16)
     _fn("swiglu", torch.bfloat16)(x.to("mps", torch.bfloat16), got, 64, threads=(9 * 16, 1, 1))
@@ -394,14 +431,18 @@ def install():
     _orig["rms_rope_split_half_"] = ck.rms_rope_split_half_
     _orig["_mod_scale_shift"] = hm._mod_scale_shift
     _orig["swiglu"] = comfy.ops.INPUT_ACT_EAGER["swiglu"]
+    from . import _upstream
     ck.rms_rope_split_half_ = _rms_rope_split_half_
-    comfy.ops.INPUT_ACT_EAGER["swiglu"] = _swiglu
+    if _upstream.allow("comfy.ops:_swiglu_eager", _orig["swiglu"], TAG):
+        comfy.ops.INPUT_ACT_EAGER["swiglu"] = _swiglu
     _orig["MLP"] = hm.MLP.forward
-    hm.MLP.forward = _mlp_forward
+    if _upstream.allow("comfy.ldm.minimax.model:MLP.forward", hm.MLP.forward, TAG):
+        hm.MLP.forward = _mlp_forward
     # block forwards (stock, and nodes that copy it such as KJ's MiniMaxLowVRAMAttention)
     # bind _mod_scale_shift by name at import
-    from ._common import rebind_everywhere
-    rebind_everywhere(_orig["_mod_scale_shift"], _mod_scale_shift)
+    if _upstream.allow("comfy.ldm.minimax.model:_mod_scale_shift", _orig["_mod_scale_shift"], TAG):
+        from ._common import rebind_everywhere
+        rebind_everywhere(_orig["_mod_scale_shift"], _mod_scale_shift)
     _installed = True
     print(f"{TAG} MiniMax H3 q/k norm+RoPE, adaLN modulate and SwiGLU fused on MPS, SwiGLU also int8-quantizing "
           f"for an int8 fc2 (self-check on first use).")

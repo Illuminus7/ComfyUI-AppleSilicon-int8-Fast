@@ -76,11 +76,16 @@ def test_mod_scale_shift_and_masked_fallback(H):
     segs = [(0, 9, 2), (9, 40, 0)]
     ref = H._orig["_mod_scale_shift"](h.float().clone(), sh, sc, segs)
     assert _err(H._mod_scale_shift(h.to("mps"), sh.to("mps"), sc.to("mps"), segs), ref) < 0.01
-    # per-token rows (masked conditioning) take the stock path
-    rows = torch.tensor([0, 1, 2] * 13 + [0], device="mps")
-    segs = [(0, 40, rows)]
-    ref = H._orig["_mod_scale_shift"](h.float().clone(), sh, sc, [(0, 40, rows.cpu())])
+    # per-token rows (masked denoise) gather in the kernel, mixed with int-row segments
+    rows = torch.tensor([0, 1, 2] * 8 + [0], device="mps")
+    segs = [(0, 9, 2), (9, 34, rows), (34, 40, 1)]
+    ref = H._orig["_mod_scale_shift"](h.float().clone(), sh, sc, [(0, 9, 2), (9, 34, rows.cpu()), (34, 40, 1)])
     assert _err(H._mod_scale_shift(h.to("mps"), sh.to("mps"), sc.to("mps"), segs), ref) < 0.01
+    # bf16 tables and chunk views (adaln_proj's layout) work too
+    table = torch.randn(3, 2 * 256, generator=g).to(torch.bfloat16)
+    sc2, sh2 = table.chunk(2, dim=-1)
+    ref = H._orig["_mod_scale_shift"](h.float().clone(), sh2.float(), sc2.float(), [(0, 9, 2), (9, 34, rows.cpu()), (34, 40, 1)])
+    assert _err(H._mod_scale_shift(h.to("mps"), sh2.to("mps"), sc2.to("mps"), segs), ref) < 0.01
 
 
 @requires_mps

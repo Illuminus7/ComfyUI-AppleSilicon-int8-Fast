@@ -875,9 +875,13 @@ def _kernel_params(self, input):
     # cast IS the per-call dequant/un-rotation this path exists to bypass
     if len(getattr(self, "weight_function", [])) or len(getattr(self, "bias_function", [])):
         return None
+    # AWQ input scaling is applied in comfy's Linear.forward, which this path bypasses
+    if getattr(self, "pre_quant_scale", None) is not None:
+        return None
 
     params = w._params
-    if getattr(params, "transposed", False):
+    # the kernel reads row-major (N, K) codes: not transposed, not comfy-kitchen's tiled order
+    if getattr(params, "transposed", False) or getattr(params, "tiled", False):
         return None
     convrot = getattr(params, "convrot", False)
     if convrot and getattr(params, "convrot_groupsize", 256) != 256:
@@ -1058,6 +1062,10 @@ def install():
             linear_cls = getattr(cls, "Linear", None)
             if linear_cls is not None and not getattr(linear_cls, "_asfp8_int8_patched", False):
                 orig_forward = linear_cls.forward
+                # the kernel path stands in for this forward's quantized branch: warn if it moved
+                from . import _upstream
+                _upstream.matches("comfy.ops:mixed_precision_ops.<locals>.MixedPrecisionOps.Linear.forward",
+                                  orig_forward, TAG)
 
                 def forward(self, input, *args, **kwargs):
                     if _dequant_enabled():

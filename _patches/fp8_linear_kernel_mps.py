@@ -154,6 +154,9 @@ def _try_fp8_kernel_forward(self, input):
             return None
         if len(getattr(self, "weight_function", [])) or len(getattr(self, "bias_function", [])):
             return None
+        # AWQ input scaling is applied in comfy's Linear.forward, which this path bypasses
+        if getattr(self, "pre_quant_scale", None) is not None:
+            return None
 
         params = w._params
         if getattr(params, "transposed", False):

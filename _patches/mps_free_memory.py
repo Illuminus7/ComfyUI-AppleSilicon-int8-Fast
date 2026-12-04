@@ -2,7 +2,7 @@
 
 On MPS ComfyUI takes free memory to be the system's available RAM. The MPS allocator has
 its own ceiling (PYTORCH_MPS_HIGH_WATERMARK_RATIO x the recommended working set, which
-prestartup_script.py sets to 1.0), and ComfyUI does not know it. With plenty of RAM free it
+prestartup_script.py sets to 1.1), and ComfyUI does not know it. With plenty of RAM free it
 leaves the text encoder beside the diffusion model, and the first big activation fails with
 "MPS backend out of memory".
 

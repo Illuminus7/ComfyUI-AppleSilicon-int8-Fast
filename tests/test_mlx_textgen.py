@@ -283,3 +283,43 @@ def test_clip_generate_forwards_mtp_on_fallback(monkeypatch):
     out = mlx_textgen._clip_generate(clip, {"t5xxl": [[(1, 1.0)]]}, mtp=False)
     assert out == ["ORIG"]
     assert seen["mtp"] is False
+
+
+# --- releasing the MLX models (they sit outside ComfyUI's model management) ---
+
+
+def _with_cached_models(monkeypatch):
+    from _patches import mlx_textgen, _mlx_gemma3
+    monkeypatch.setattr(_mlx_qwen3vl, "_MODELS", {"q": object()})
+    monkeypatch.setattr(_mlx_gemma3, "_MODELS", {"g": object()})
+    return mlx_textgen, _mlx_gemma3
+
+
+def test_release_clears_both_backends(monkeypatch):
+    mlx_textgen, g = _with_cached_models(monkeypatch)
+    assert mlx_textgen.release("test") is True
+    assert not _mlx_qwen3vl._MODELS and not g._MODELS
+    assert mlx_textgen.release("test") is False          # nothing left: no-op
+
+
+def test_unload_all_models_releases_then_unloads(monkeypatch):
+    mlx_textgen, g = _with_cached_models(monkeypatch)
+    calls = []
+    wrapped = mlx_textgen._wrap_unload_all(lambda *a, **k: calls.append(bool(g._MODELS)))
+    wrapped()
+    assert calls == [False]                               # released before ComfyUI unloads
+
+
+def test_free_memory_releases_only_when_short(monkeypatch):
+    mlx_textgen, g = _with_cached_models(monkeypatch)
+    class MM:
+        free = 10
+        @classmethod
+        def get_free_memory(cls, device):
+            return cls.free
+    seen = []
+    wrapped = mlx_textgen._wrap_free_memory(MM, lambda req, dev, *a, **k: seen.append(req))
+    wrapped(5, "mps")
+    assert g._MODELS and seen == [5]                      # enough memory: models kept
+    wrapped(50, "mps")
+    assert not g._MODELS and seen == [5, 50]              # short: released, then ComfyUI frees

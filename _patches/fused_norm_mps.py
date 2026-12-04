@@ -31,20 +31,19 @@ kernel void fused_rmsnorm_modulate(
     device const @T@*   shift    [[buffer(3)]],
     device const @T@*   residual [[buffer(4)]],
     device       @T@*   out      [[buffer(5)]],
-    device const int*   meta     [[buffer(6)]],
-    device const float* epsb     [[buffer(7)]],
+    constant long*      meta     [[buffer(6)]],
+    constant float&     eps      [[buffer(7)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
     uint  lid   [[thread_index_in_threadgroup]],
     uint  sgid  [[simdgroup_index_in_threadgroup]],
     uint  lane  [[thread_index_in_simdgroup]])
 {
-    const int   D     = meta[0];
-    const int   rpgS  = meta[1];
-    const int   rpgH  = meta[2];
-    const int   flags = meta[3];
+    const int   D     = int(meta[0]);
+    const int   rpgS  = int(meta[1]);
+    const int   rpgH  = int(meta[2]);
+    const int   flags = int(meta[3]);
     const uint  ny    = uint(meta[4]);
     const uint  rows  = uint(meta[5]);
-    const float eps   = epsb[0];
 
     const uint  row  = tgpig.z * ny + tgpig.y;
     if (row >= rows) return;
@@ -86,20 +85,19 @@ kernel void fused_rmsnorm_modulate_vec4(
     device const @T@*   shift    [[buffer(3)]],
     device const @T@*   residual [[buffer(4)]],
     device       @T@*   out      [[buffer(5)]],
-    device const int*   meta     [[buffer(6)]],
-    device const float* epsb     [[buffer(7)]],
+    constant long*      meta     [[buffer(6)]],
+    constant float&     eps      [[buffer(7)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
     uint  lid   [[thread_index_in_threadgroup]],
     uint  sgid  [[simdgroup_index_in_threadgroup]],
     uint  lane  [[thread_index_in_simdgroup]])
 {
-    const int   D     = meta[0];
-    const int   rpgS  = meta[1];
-    const int   rpgH  = meta[2];
-    const int   flags = meta[3];
+    const int   D     = int(meta[0]);
+    const int   rpgS  = int(meta[1]);
+    const int   rpgH  = int(meta[2]);
+    const int   flags = int(meta[3]);
     const uint  ny    = uint(meta[4]);
     const uint  rows  = uint(meta[5]);
-    const float eps   = epsb[0];
 
     const uint  row  = tgpig.z * ny + tgpig.y;
     if (row >= rows) return;
@@ -140,8 +138,6 @@ _TG = 128
 _TG4 = 256
 _NY = 32768                      # threadgroups along grid.y per z-slab (z-tiling)
 _libs: dict[str, object] = {}
-_meta_cache: dict[tuple, torch.Tensor] = {}
-_eps_cache: dict[tuple, torch.Tensor] = {}
 _dummy_cache: dict[tuple, torch.Tensor] = {}
 _warned = False
 _last_backend = "fallback"       # "kernel" | "fallback"; set before every return (test/bench spy)
@@ -154,24 +150,6 @@ def _get_lib(dtype):
         lib = torch.mps.compile_shader(_MSL.replace("@T@", t))
         _libs[t] = lib
     return lib
-
-
-def _meta(D, rpgS, rpgH, flags, ny, rows, device):
-    key = (int(D), int(rpgS), int(rpgH), int(flags), int(ny), int(rows), str(device))
-    t = _meta_cache.get(key)
-    if t is None:
-        t = torch.tensor([D, rpgS, rpgH, flags, ny, rows], dtype=torch.int32, device=device)
-        _meta_cache[key] = t
-    return t
-
-
-def _eps(eps, device):
-    key = (float(eps), str(device))
-    t = _eps_cache.get(key)
-    if t is None:
-        t = torch.tensor([float(eps)], dtype=torch.float32, device=device)
-        _eps_cache[key] = t
-    return t
 
 
 def _expand_mod(t, D, rows):
@@ -276,8 +254,9 @@ def fused_rmsnorm_modulate(x, weight, eps=1e-6, scale=None, shift=None, residual
         ny = min(rows, _NY)
         nz = (rows + ny - 1) // ny
         out = torch.empty_like(xc)
-        meta = _meta(D, rpgS, rpgH, flags, ny, rows, x.device)
-        epsb = _eps(eps, x.device)
+        # bound by value (setBytes), so no per-shape device buffer to allocate or cache
+        meta = [int(D), int(rpgS), int(rpgH), int(flags), int(ny), int(rows)]
+        epsb = float(eps)
         lib = _get_lib(x.dtype)
         if D % 4 == 0:
             lib.fused_rmsnorm_modulate_vec4(

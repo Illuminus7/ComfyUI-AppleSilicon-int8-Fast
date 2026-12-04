@@ -17,7 +17,7 @@ Alternative: Open the terminal, cd to your custom nodes folder, type git clone h
 
 The kernels are tuned on an M5 Max. Smaller M5 chips run the same kernels with fewer GPU cores; they should get the same relative speedups, but the large models (MiniMax H3 needs about 40 GB) won't fit in their memory.
 
-This was tested with ComfyUI v0.43 and PyTorch 2.13 to 2.15. Future updates may break compatibility.
+This was tested with ComfyUI v0.43 to v0.46 and PyTorch 2.13 to 2.15. Future updates may break compatibility. Some speedups replace ComfyUI functions with fused versions of the same code; if a ComfyUI update changes one of them, the console says so at startup. Set `ASFP8_UPSTREAM_STRICT=1` to use ComfyUI's own code for those until the node is updated.
 
 No startup arguments are needed (Comfy Desktop's default `--enable-manager` is fine). Memory-related arguments are not recommended.
 
@@ -30,6 +30,8 @@ Sample workflows for Krea 2, MiniMax H3 and LTX 2.5 are on Hugging Face: [Illumi
 - ComfyUI Desktop: run `launchctl setenv INT8_ATTENTION off` in the terminal, then restart ComfyUI (`launchctl unsetenv INT8_ATTENTION` turns it back on).
 
 **Faster model loading** is on by default. When memory is tight, large models load without briefly taking twice their size in memory, which avoids swapping (on a 48 GB Mac, the first MiniMax H3 image takes about 30 seconds instead of 2 minutes). To turn it off, set `APPLESILICON_MMAP_LOAD=off` the same way. Switching between workflows (for example from MiniMax H3 video to H3 image) also frees the previous model's memory before the next one loads. When a video needs the memory, a large text encoder (such as MiniMax H3's) is also unloaded before sampling, which reduces swapping. To keep it loaded, set `APPLESILICON_TE_OFFLOAD=off`. When an app asks ComfyUI to free its memory (`/free`), the models are dropped right away instead of first being copied back to RAM, which could take minutes on a Mac that was short of memory; `APPLESILICON_FAST_FREE=off` turns this off.
+
+**Prompt expansion on MLX.** When `mlx-lm` or `mlx-vlm` is installed, the TextGenerate step for a Qwen3-VL 4B text encoder (Krea 2) or a Gemma 3 12B one (LTX 2) runs on MLX, which is much faster than PyTorch for token-by-token generation. It does not use the text encoder file you loaded: it uses a separate 4-bit MLX model that is downloaded from Hugging Face the first time (`mlx-community/Qwen3-VL-4B-Instruct-4bit`, and for Gemma `mlx-community/gemma-3-12b-it-qat-abliterated-lm-4bit`, an abliterated build matching the encoder LTX 2 usually ships with). So the expanded prompt can differ from what the loaded encoder would write. Choose other MLX models with `ASFP8_MLX_QWEN3VL_REPO` / `ASFP8_MLX_GEMMA3_REPO`, or turn it off with `ASFP8_DISABLE_MLX_TEXTGEN=1`. The MLX model stays loaded between runs and is released when models are unloaded (including `/free`) or when ComfyUI needs the memory for another model. Other encoders, such as LTX 2.5's Gemma 4, use ComfyUI's own generation.
 
 ### Krea 2
 
@@ -65,6 +67,19 @@ Sample workflows for Krea 2, MiniMax H3 and LTX 2.5 are on Hugging Face: [Illumi
 | `ltx-2.5-video-vae-bf16.safetensors` | `vae` | 1.5 GB | [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5/resolve/main/vae/ltx-2.5-video-vae-bf16.safetensors) |
 | `ltx-2.5-audio-vae-bf16.safetensors` | `vae` | 0.4 GB | [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5/resolve/main/vae/ltx-2.5-audio-vae-bf16.safetensors) |
 | `ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors` | `latent_upscale_models` | 1.0 GB | [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5/resolve/main/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors) |
+
+## Running the tests
+
+The tests find ComfyUI three folders up, so run them from this folder inside `ComfyUI/custom_nodes/`, with ComfyUI's own Python. pytest isn't part of ComfyUI, so install it there first:
+
+```bash
+python -m pip install pytest
+python -m pytest tests
+```
+
+Most tests need an Apple Silicon GPU and skip without one. `tests/` is left out of the published package.
+
+After a ComfyUI release, `python tests/upstream_fingerprints.py /path/to/ComfyUI v0.47.1` lists which replaced functions changed; `tests/test_upstream.py` fails until they are reviewed.
 
 ## License
 

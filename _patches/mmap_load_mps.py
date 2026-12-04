@@ -13,7 +13,9 @@ duplicate, no file cache growth. Anything unusual falls back to torch's own path
 Unloading has the mirror problem: ComfyUI moves weights "to the CPU" to free memory, which on
 unified memory only copies them into ordinary RAM. A weight that arrived by the path above
 and still holds the file's values goes back as the mapped tensor it came from instead: no
-copy, and the memory really is released.
+copy, and the memory really is released. "Still holds" is checked with a sample of values
+and then a position-sensitive checksum over every byte, computed on the GPU at load and at
+return, so a sparse in-place edit is not mistaken for the file's contents.
 
 This only happens where memory is tight: when the model's file, counted twice for torch's
 duplicate, would not fit beside what MPS already holds in 60% of the machine's RAM. With
@@ -50,11 +52,13 @@ _MAXPATHLEN = 1024
 
 _TIGHT_FRACTION = 0.6             # of physical RAM; see _tight()
 _DECISION_TTL = 5.0               # seconds a per-file decision holds between weights
-_SAMPLES = 64                     # values compared before a weight is taken to be unchanged
+_SAMPLES = 64                     # values compared first: a cheap early reject
+_CK_CHUNK = 1 << 14               # words per partial sum of the checksum
+_CK_SLICE = 1 << 24               # words reduced per launch, bounding any int64 temporary
 
 stats = {"fast_bytes": 0, "fast_tensors": 0, "fallback_tensors": 0, "returned_tensors": 0}
 
-# MPS storage -> (weak ref to it, the mapped tensor it was read from, sampled bytes).
+# MPS storage -> (weak ref to it, the mapped tensor it was read from, sampled bytes, checksum).
 # Holding the mapped tensor keeps the mapping alive; untouched, it costs no memory.
 _sources = {}
 
@@ -128,7 +132,6 @@ _pid = None
 _lock = threading.Lock()
 _scratch = None          # anonymous, page-aligned, reused for every read
 _scratch_view = None
-_fds = {}                # (dev, ino) -> uncached read fd
 _mode = "auto"           # "auto" or "on"
 _ram = 0                 # physical memory in bytes
 _decisions = {}          # (dev, ino) -> (tight?, time of the last weight from that file)
@@ -200,16 +203,16 @@ def _tight(key, file_size):
     return tight
 
 
-def _fd_for(path, key):
-    fd = _fds.get(key)
-    if fd is None:
-        fd = os.open(path, os.O_RDONLY)
-        st = os.fstat(fd)
-        if (st.st_dev & 0xFFFFFFFF, st.st_ino) != (key[0] & 0xFFFFFFFF, key[1]):
-            os.close(fd)     # the path now names another file than the one mapped
-            return None
-        fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
-        _fds[key] = fd
+def _open_uncached(path, key):
+    """An uncached read fd for the mapped file, or None when the path now names another file.
+    Opened per weight and closed after it, so no descriptor outlives the load (an open one
+    would keep a deleted or replaced model file's disk space until ComfyUI exits)."""
+    fd = os.open(path, os.O_RDONLY)
+    st = os.fstat(fd)
+    if (st.st_dev & 0xFFFFFFFF, st.st_ino) != (key[0] & 0xFFFFFFFF, key[1]):
+        os.close(fd)
+        return None
+    fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
     return fd
 
 
@@ -244,29 +247,57 @@ def _move(self, device):
     if not _tight(key, file_size):
         return None
     with _lock:
-        fd = _fd_for(path, key)
+        fd = _open_uncached(path, key)
         if fd is None:
             return None
-        if nbytes <= _SCRATCH_MAX:
-            host = _typed(_read(fd, offset, nbytes), self.dtype)
-            out = _orig_to(host.reshape(self.shape), device)
-            torch.mps.synchronize()      # the copy reads the scratch buffer asynchronously
-            _remember(out, self, host)
-            return out
-        out = torch.empty(self.shape, dtype=self.dtype, device=device)
-        flat = out.view(-1)
-        item = self.element_size()
-        step = _SCRATCH_MAX // item
-        for i in range(0, self.numel(), step):
-            n = min(step, self.numel() - i)
-            flat[i:i + n].copy_(_typed(_read(fd, offset + i * item, n * item), self.dtype))
-            torch.mps.synchronize()
+        try:
+            return _move_from(fd, self, device, offset, nbytes)
+        finally:
+            os.close(fd)
+
+
+def _move_from(fd, self, device, offset, nbytes):
+    if nbytes <= _SCRATCH_MAX:
+        host = _typed(_read(fd, offset, nbytes), self.dtype)
+        out = _orig_to(host.reshape(self.shape), device)
+        torch.mps.synchronize()      # the copy reads the scratch buffer asynchronously
+        _remember(out, self, host)
         return out
+    out = torch.empty(self.shape, dtype=self.dtype, device=device)
+    flat = out.view(-1)
+    item = self.element_size()
+    step = _SCRATCH_MAX // item
+    for i in range(0, self.numel(), step):
+        n = min(step, self.numel() - i)
+        flat[i:i + n].copy_(_typed(_read(fd, offset + i * item, n * item), self.dtype))
+        torch.mps.synchronize()
+    return out
 
 
 def _sample(flat):
     """A fixed, evenly spread handful of flat's elements."""
     return flat[::max(1, flat.numel() // _SAMPLES)][:_SAMPLES]
+
+
+def _checksum(t):
+    """Position-sensitive checksum of t's bytes, computed on t's device: int64 sums of
+    _CK_CHUNK-word chunks, combined plain and weighted by chunk index (int64 wraparound is
+    fine, both sides wrap alike). Any value change moves the plain sum; moving values between
+    chunks moves the weighted one."""
+    nbytes = t.numel() * t.element_size()
+    word = torch.int32 if nbytes % 4 == 0 else torch.int16 if nbytes % 2 == 0 else torch.uint8
+    w = t.reshape(-1).view(torch.uint8).view(word)
+    parts = []
+    for i in range(0, w.numel(), _CK_SLICE):
+        sl = w[i:i + _CK_SLICE]
+        full = sl.numel() // _CK_CHUNK * _CK_CHUNK
+        if full:
+            parts.append(sl[:full].view(-1, _CK_CHUNK).sum(1, dtype=torch.int64))
+        if full < sl.numel():
+            parts.append(sl[full:].sum(dtype=torch.int64).view(1))
+    v = torch.cat(parts)
+    idx = torch.arange(1, v.numel() + 1, device=v.device, dtype=torch.int64)
+    return tuple(torch.stack([v.sum(), (v * idx).sum()]).tolist())
 
 
 def _remember(out, source, host):
@@ -277,7 +308,7 @@ def _remember(out, source, host):
             del _sources[k]
     storage = out.untyped_storage()
     sample = bytes(_sample(host).contiguous().view(torch.uint8).numpy())
-    _sources[storage._cdata] = (StorageWeakRef(storage), source.detach(), sample)
+    _sources[storage._cdata] = (StorageWeakRef(storage), source.detach(), sample, _checksum(out))
 
 
 def _return(self):
@@ -286,7 +317,7 @@ def _return(self):
     entry = _sources.get(storage._cdata)
     if entry is None:
         return None
-    ref, source, sample = entry
+    ref, source, sample, checksum = entry
     del _sources[storage._cdata]         # handed out once: the caller may write to it
     if ref.expired() or source.dtype != self.dtype or source.numel() != self.numel():
         return None
@@ -295,6 +326,8 @@ def _return(self):
     now = _orig_to(_sample(self.reshape(-1)), "cpu").contiguous().view(torch.uint8)
     if bytes(now.numpy()) != sample:
         return None                      # written to since it was loaded
+    if _checksum(self) != checksum:
+        return None                      # written to where the sample didn't look
     if not _untouched(source.data_ptr(), source.numel() * source.element_size()):
         return None
     return source.reshape(self.shape)

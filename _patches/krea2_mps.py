@@ -34,12 +34,14 @@ _MSL = r"""
 using namespace metal;
 """ + ROWQ_MSL + r"""
 
-// out = x * rsqrt(mean(x^2) + eps) * (1 + w) [* (1 + scale[b]) + shift[b]], one threadgroup
-// per row; w is the RMSNorm's zero-centred scale, scale/shift the adaLN modulation rows
+// out = x * rsqrt(mean(x^2) + eps) * (1 + w) [* (1 + scale[m]) + shift[m]], one threadgroup
+// per row; w is the RMSNorm's zero-centred scale, scale/shift the adaLN modulation rows.
+// m = b, the row's batch, or b + ref_off for its tokens from split on (edit mode's reference rows)
 template <typename T>
 inline void norm_mod(const device T* x, device T* out, const device float* w, const device T* scale,
                      const device T* shift, uint D, uint rows_per_b, uint mod_bstride, float eps,
-                     uint has_mod, uint row, uint tid, uint nt, uint sg, uint lane, threadgroup float* red) {
+                     uint has_mod, uint split, uint ref_off, uint row, uint tid, uint nt, uint sg, uint lane,
+                     threadgroup float* red) {
   const device T* xr = x + ulong(row) * D;
   float ss = 0.0f;
   for (uint c = tid * 4; c < D; c += nt * 4) {
@@ -52,7 +54,7 @@ inline void norm_mod(const device T* x, device T* out, const device float* w, co
   const uint nsg = (nt + 31) / 32;
   ss = simd_sum((lane < nsg) ? red[lane] : 0.0f);
   const float r = rsqrt(ss / float(D) + eps);
-  const ulong mb = ulong(row / rows_per_b) * mod_bstride;
+  const ulong mb = ulong(row / rows_per_b + (row % rows_per_b >= split ? ref_off : 0u)) * mod_bstride;
   for (uint c = tid * 4; c < D; c += nt * 4) {
     float4 v = float4(*(const device vec<T, 4>*)(xr + c)) * r * (1.0f + *(const device float4*)(w + c));
     if (has_mod)
@@ -66,7 +68,7 @@ template <typename T, bool ROT, int NSG, int MAXG>
 inline void norm_mod_q_impl(const device T* x, device T* out, const device float* w, const device T* scale,
                             const device T* shift, device char* q, device float* qscale,
                             uint D, uint rows_per_b, uint mod_bstride, float eps, uint has_mod,
-                            uint row, uint sg, uint lane, threadgroup float* red) {
+                            uint split, uint ref_off, uint row, uint sg, uint lane, threadgroup float* red) {
   const device T* xr = x + ulong(row) * D;
   device T* orow = out + ulong(row) * D;
   q += ulong(row) * D;
@@ -83,7 +85,7 @@ inline void norm_mod_q_impl(const device T* x, device T* out, const device float
   threadgroup_barrier(mem_flags::mem_threadgroup);
   ss = simd_sum((lane < NSG) ? red[lane] : 0.0f);
   const float r = rsqrt(ss / float(D) + eps);
-  const ulong mb = ulong(row / rows_per_b) * mod_bstride;
+  const ulong mb = ulong(row / rows_per_b + (row % rows_per_b >= split ? ref_off : 0u)) * mod_bstride;
   float buf[MAXG][8];
   float amax = 0.0f;
   int cnt = 0;
@@ -215,10 +217,12 @@ kernel void norm_mod_q_##NSG##_##S##_##RS(const device T* x [[buffer(0)]], devic
                                           device float* qs [[buffer(6)]], constant uint& D [[buffer(7)]], \
                                           constant uint& rows_per_b [[buffer(8)]], constant uint& mod_bstride [[buffer(9)]], \
                                           constant float& eps [[buffer(10)]], constant uint& has_mod [[buffer(11)]], \
+                                          constant uint& split [[buffer(12)]], constant uint& ref_off [[buffer(13)]], \
                                           uint row [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
                                           uint lane [[thread_index_in_simdgroup]]) { \
   threadgroup float red[NSG]; \
-  norm_mod_q_impl<T, ROT, NSG, MAXG>(x, out, w, scale, shift, q, qs, D, rows_per_b, mod_bstride, eps, has_mod, row, sg, lane, red); \
+  norm_mod_q_impl<T, ROT, NSG, MAXG>(x, out, w, scale, shift, q, qs, D, rows_per_b, mod_bstride, eps, has_mod, split, ref_off, \
+                                     row, sg, lane, red); \
 }
 #define K2Q_PAIR(NAME, IMPL, S, T, RS, ROT) \
 K2Q_ONE(NAME, IMPL, S, T, RS, ROT, n, false, 8, 4) \
@@ -231,11 +235,12 @@ kernel void norm_mod_##S(const device T* x [[buffer(0)]], device T* out [[buffer
                          const device T* scale [[buffer(3)]], const device T* shift [[buffer(4)]], constant uint& D [[buffer(5)]], \
                          constant uint& rows_per_b [[buffer(6)]], constant uint& mod_bstride [[buffer(7)]], \
                          constant float& eps [[buffer(8)]], constant uint& has_mod [[buffer(9)]], \
+                         constant uint& split [[buffer(10)]], constant uint& ref_off [[buffer(11)]], \
                          uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
                          uint nt [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], \
                          uint lane [[thread_index_in_simdgroup]]) { \
   threadgroup float red[32]; \
-  norm_mod<T>(x, out, w, scale, shift, D, rows_per_b, mod_bstride, eps, has_mod, row, tid, nt, sg, lane, red); \
+  norm_mod<T>(x, out, w, scale, shift, D, rows_per_b, mod_bstride, eps, has_mod, split, ref_off, row, tid, nt, sg, lane, red); \
 } \
 K2NM_ONE(S, T, r, true,  8, 4) K2NM_ONE(S, T, n, false, 8, 4) \
 K2NM_ONE(S, T, r, true, 16, 4) K2NM_ONE(S, T, n, false, 16, 4) \
@@ -250,12 +255,15 @@ kernel void qk_norm_rope_##S(const device T* x [[buffer(0)]], device T* out [[bu
                              uint t [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
   qk_norm_rope<T>(x, out, w, f, L, H, in_stride, f_bstride, eps, has_rope, t / 32, lane); \
 } \
-/* out = x + g[b] * y, g broadcast over the rows of each batch */ \
+/* out = x + g[m] * y, g broadcast over the rows of each batch; m = b, or b + ref_off from */ \
+/* element split_e of the batch on (edit mode's reference tokens) */ \
 kernel void gated_add_##S(const device T* x [[buffer(0)]], const device T* g [[buffer(1)]], const device T* y [[buffer(2)]], \
                           device T* out [[buffer(3)]], constant uint& D [[buffer(4)]], constant uint& per_b [[buffer(5)]], \
-                          constant uint& g_bstride [[buffer(6)]], uint i [[thread_position_in_grid]]) { \
+                          constant uint& g_bstride [[buffer(6)]], constant uint& split_e [[buffer(7)]], \
+                          constant uint& ref_off [[buffer(8)]], uint i [[thread_position_in_grid]]) { \
   const ulong e = ulong(i) * 4; \
-  const float4 gv = float4(*(const device vec<T, 4>*)(g + ulong(e / per_b) * g_bstride + e % D)); \
+  const ulong m = e / per_b + (e % per_b >= split_e ? ref_off : 0u); \
+  const float4 gv = float4(*(const device vec<T, 4>*)(g + m * g_bstride + e % D)); \
   *(device vec<T, 4>*)(out + e) = vec<T, 4>(float4(*(const device vec<T, 4>*)(x + e)) + gv * float4(*(const device vec<T, 4>*)(y + e))); \
 } \
 kernel void sigmoid_mul_##S(const device T* y [[buffer(0)]], const device T* g [[buffer(1)]], device T* out [[buffer(2)]], \
@@ -281,20 +289,32 @@ def _fn(name, dtype):
     return getattr(_lib, f"{name}_{_SUFFIX[dtype]}")
 
 
-def _norm_mod(x, norm, scale=None, shift=None):
-    """norm(x) [* (1 + scale) + shift] for a Krea2 RMSNorm; scale/shift are [B, 1, D] rows."""
+def _mod_layout(x, scale, tzi):
+    """(rows_per_b, bstride, has_mod, split, ref_off): how the kernels address modulation rows.
+    Row r of batch b reads scale[b]; with tzi (Krea2 edit mode, scale holding the B image rows
+    then the B reference rows) its tokens from tzi on read scale[B + b] instead."""
+    rows = x.numel() // x.shape[-1]
+    if scale is None:
+        return rows, 0, 0, rows, 0
+    if tzi is None:
+        rows_per_b = rows // scale.shape[0]
+        return rows_per_b, scale.stride(0), 1, rows_per_b, 0
+    return rows // x.shape[0], scale.stride(0), 1, int(tzi), x.shape[0]
+
+
+def _norm_mod(x, norm, scale=None, shift=None, tzi=None):
+    """norm(x) [* (1 + scale) + shift] for a Krea2 RMSNorm; scale/shift are [B, 1, D] rows
+    ([2B, 1, D] with tzi, see _mod_layout)."""
     D = x.shape[-1]
     x = x.contiguous()
     out = torch.empty_like(x)
     w = norm.scale.to(device=x.device, dtype=torch.float32).contiguous()
     rows = x.numel() // D
+    rows_per_b, bstride, has_mod, split, ref_off = _mod_layout(x, scale, tzi)
     if scale is None:
         scale = shift = x
-        rows_per_b, bstride, has_mod = rows, 0, 0
-    else:
-        rows_per_b, bstride, has_mod = rows // scale.shape[0], scale.stride(0), 1
     nt = min(1024, max(32, D // 4 // 32 * 32))
-    _fn("norm_mod", x.dtype)(x, out, w, scale, shift, D, rows_per_b, bstride, float(norm.eps), has_mod,
+    _fn("norm_mod", x.dtype)(x, out, w, scale, shift, D, rows_per_b, bstride, float(norm.eps), has_mod, split, ref_off,
                              threads=(rows * nt, 1, 1), group_size=(nt, 1, 1))
     return out
 
@@ -315,11 +335,14 @@ def _qk_norm_rope(x, heads, norm, freqs):
     return out
 
 
-def _gated_add(x, g, y):
-    """x + g * y with g a [B, 1, D] row per batch."""
+def _gated_add(x, g, y, tzi=None):
+    """x + g * y with g a [B, 1, D] row per batch ([2B, 1, D] with tzi: tokens from tzi on
+    take the reference rows g[B:])."""
     out = torch.empty_like(x)
     D = x.shape[-1]
-    _fn("gated_add", x.dtype)(x, g, y.contiguous(), out, D, x.numel() // x.shape[0], g.stride(0),
+    per_b = x.numel() // x.shape[0]
+    split_e, ref_off = (per_b, 0) if tzi is None else (int(tzi) * D, x.shape[0])
+    _fn("gated_add", x.dtype)(x, g, y.contiguous(), out, D, per_b, g.stride(0), split_e, ref_off,
                               threads=(x.numel() // 4, 1, 1))
     return out
 
@@ -330,38 +353,37 @@ def _sigmoid_mul(y, g):
     return out
 
 
-def _norm_mod_q_run(x, norm, scale, shift, convrot):
+def _norm_mod_q_run(x, norm, scale, shift, convrot, tzi=None):
     """(norm_mod(x), (convrot, q, qscale)) in one pass; D a multiple of 256, at most 16384."""
     D = x.shape[-1]
     x = x.contiguous()
     out = torch.empty_like(x)
     w = norm.scale.to(device=x.device, dtype=torch.float32).contiguous()
     rows = x.numel() // D
+    rows_per_b, bstride, has_mod, split, ref_off = _mod_layout(x, scale, tzi)
     if scale is None:
         scale = shift = x
-        rows_per_b, bstride, has_mod = rows, 0, 0
-    else:
-        rows_per_b, bstride, has_mod = rows // scale.shape[0], scale.stride(0), 1
     q = torch.empty(rows, D, device=x.device, dtype=torch.int8)
     qscale = torch.empty(rows, device=x.device, dtype=torch.float32)
     nsg = 8 if D <= 8192 else 16
     kname = f"norm_mod_q_{nsg}_{_SUFFIX[x.dtype]}_{'r' if convrot else 'n'}"
     getattr(_lib, kname)(x, out, w, scale, shift, q, qscale, D, rows_per_b, bstride,
-                         float(norm.eps), has_mod, threads=(rows * nsg * 32, 1, 1), group_size=(nsg * 32, 1, 1))
+                         float(norm.eps), has_mod, split, ref_off,
+                         threads=(rows * nsg * 32, 1, 1), group_size=(nsg * 32, 1, 1))
     return out, (convrot, q, qscale)
 
 
-def _norm_mod_q(x, norm, scale, shift, *linears):
+def _norm_mod_q(x, norm, scale, shift, *linears, tzi=None):
     """norm_mod(x) + pre-quantized (convrot, q, qscale) in one pass when any target linear runs int8."""
     D = x.shape[-1]
     if D <= 16384 and D % 256 == 0 and _q_ok():
         convrot = quant_target(x, *linears)
         if convrot is not None:
             try:
-                return _norm_mod_q_run(x, norm, scale, shift, convrot)
+                return _norm_mod_q_run(x, norm, scale, shift, convrot, tzi)
             except Exception as e:
                 fused_failed("Krea2 norm_mod_q", e)
-    return _norm_mod(x, norm, scale, shift), None
+    return _norm_mod(x, norm, scale, shift, tzi), None
 
 
 def _silu_mul_q(g, u, convrot, write_out):
@@ -413,6 +435,16 @@ def _verify():
     ref = (1 + s) * _orig["RMSNorm"](norm, x) + b
     out = _norm_mod(x.to("mps", torch.bfloat16), norm, s.to("mps", torch.bfloat16), b.to("mps", torch.bfloat16)).cpu().float()
     errs = [((out - ref).norm() / ref.norm()).item()]
+    # edit mode: tokens from tzi on take the reference rows s2[2:], b2[2:]
+    s2, b2 = (torch.randn(4, 1, 256, generator=g) * 0.1 for _ in range(2))
+    ref = _orig["RMSNorm"](norm, x)
+    ref = torch.cat([(1 + s2[:2]) * ref[:, :3] + b2[:2], (1 + s2[2:]) * ref[:, 3:] + b2[2:]], dim=1)
+    out = _norm_mod(x.to("mps", torch.bfloat16), norm, s2.to("mps", torch.bfloat16), b2.to("mps", torch.bfloat16), 3)
+    errs.append(((out.cpu().float() - ref).norm() / ref.norm()).item())
+    yy = torch.randn(2, 5, 256, generator=g)
+    want = torch.cat([x[:, :3] + s2[:2] * yy[:, :3], x[:, 3:] + s2[2:] * yy[:, 3:]], dim=1)
+    got = _gated_add(x.to("mps", torch.bfloat16), s2.to("mps", torch.bfloat16), yy.to("mps", torch.bfloat16), 3)
+    errs.append(((got.cpu().float() - want).norm() / want.norm()).item())
     qn = km.RMSNorm(128)
     qn.scale = torch.nn.Parameter(torch.randn(128, generator=g) * 0.1)
     q = torch.randn(2, 7, 3 * 128, generator=g)
@@ -552,20 +584,30 @@ def _attention_forward(self, x, freqs=None, mask=None, transformer_options={}):
     return self.wo(_sigmoid_mul(out, gate))
 
 
+def _edit_mode_ok(x, vec, tzi):
+    """Edit mode (reference latents) the kernels can address: vec holds the B image rows then
+    B reference rows, and tzi splits each batch's tokens between them."""
+    return (isinstance(tzi, int) and not isinstance(tzi, bool) and 0 <= tzi <= x.shape[1]
+            and x.dim() == 3 and vec.shape[0] == 2 * x.shape[0])
+
+
 def _block_forward(self, x, vec, freqs, mask=None, timestep_zero_index=None, transformer_options={}):
-    if timestep_zero_index is not None or not _fast(x):
+    tzi = timestep_zero_index
+    if not _fast(x) or (tzi is not None and not _edit_mode_ok(x, vec, tzi)):
         return _orig["SingleStreamBlock"](self, x, vec, freqs, mask, timestep_zero_index, transformer_options)
     prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
+    if tzi is not None and prescale.shape[0] != 2 * x.shape[0]:
+        return _orig["SingleStreamBlock"](self, x, vec, freqs, mask, timestep_zero_index, transformer_options)
     attn_projs = tuple(p for n in ("wq", "wk", "wv", "gate") if (p := getattr(self.attn, n, None)) is not None)
-    h, q_attn = _norm_mod_q(x, self.prenorm, prescale, preshift, *attn_projs)
+    h, q_attn = _norm_mod_q(x, self.prenorm, prescale, preshift, *attn_projs, tzi=tzi)
     with shared_activation(h, q_attn):
         attn_out = self.attn(h, freqs, mask, transformer_options=transformer_options)
-    x = _gated_add(x, pregate, attn_out)
+    x = _gated_add(x, pregate, attn_out, tzi)
     mlp_projs = tuple(p for n in ("gate", "up") if (p := getattr(self.mlp, n, None)) is not None)
-    h, q_mlp = _norm_mod_q(x, self.postnorm, postscale, postshift, *mlp_projs)
+    h, q_mlp = _norm_mod_q(x, self.postnorm, postscale, postshift, *mlp_projs, tzi=tzi)
     with shared_activation(h, q_mlp):
         mlp_out = self.mlp(h)
-    return _gated_add(x, postgate, mlp_out)
+    return _gated_add(x, postgate, mlp_out, tzi)
 
 
 def _last_forward(self, x, tvec):
@@ -586,9 +628,11 @@ def install():
         import comfy.ldm.krea2.model as km
     except Exception:
         return
+    from . import _upstream
     for cls, fn in ((km.RMSNorm, _rmsnorm_forward), (km.SwiGLU, _swiglu_forward), (km.Attention, _attention_forward),
                     (km.SingleStreamBlock, _block_forward), (km.LastLayer, _last_forward)):
         _orig[cls.__name__] = cls.forward
-        cls.forward = fn
+        if _upstream.allow(f"comfy.ldm.krea2.model:{cls.__name__}.forward", cls.forward, TAG):
+            cls.forward = fn
     _installed = True
     print(f"{TAG} Krea2 norm/modulation/RoPE/gating fused on MPS (self-check on first use).")

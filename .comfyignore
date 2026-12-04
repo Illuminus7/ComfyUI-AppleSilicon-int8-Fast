@@ -26,3 +26,6 @@ blog-*.md
 __pycache__/
 *.pyc
 .DS_Store
+
+# comfy node pack output
+node.zip

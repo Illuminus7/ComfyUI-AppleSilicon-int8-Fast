@@ -66,10 +66,18 @@ def on_first_model_load(fn):
         import comfy.model_management as mm
         orig = mm.load_models_gpu
 
+        done = False
+
         def load_models_gpu(*args, **kwargs):
-            mm.load_models_gpu = orig
-            for f in _first_load:
-                f()
+            nonlocal done
+            if not done:
+                done = True
+                # restore only if nothing wrapped us since: else putting orig back would
+                # drop that wrapper, and we stay in its chain as a pass-through
+                if mm.load_models_gpu is load_models_gpu:
+                    mm.load_models_gpu = orig
+                for f in _first_load:
+                    f()
             return orig(*args, **kwargs)
 
         mm.load_models_gpu = load_models_gpu

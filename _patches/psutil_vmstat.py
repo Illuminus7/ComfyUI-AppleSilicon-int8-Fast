@@ -26,7 +26,7 @@ def _sysctl_int(name):
 
 
 def _vm_stat():
-    out = subprocess.check_output(["vm_stat"]).decode()
+    out = subprocess.check_output(["/usr/bin/vm_stat"]).decode()
     page = int(re.search(r"page size of (\d+) bytes", out).group(1))
     d = {}
     for line in out.splitlines():
@@ -50,7 +50,7 @@ def _virtual_memory_vmstat():
     speculative = d.get("Pages speculative", 0) * page
     avail = inactive + free
     used = active + wired
-    free -= speculative
+    free = max(0, free - speculative)
     percent = round((total - avail) / total * 100, 1) if total else 0.0
     return _svmem(total, avail, percent, used, free, active, inactive, wired)
 

@@ -18,30 +18,21 @@ from .._extbuild import (  # noqa: F401  (re-exported for the build-lock tests)
     _build_timeout,
     _clear_stale_lock,
     _cpp_load_guarded,
+    default_nospace_root,
+    ensure_ninja,
+    nospace_torch_lib,
+    versioned_build_dir,
 )
-from .. import _env
 
 _mod = None
 _tried = False
 
-_NOSPACE_ROOT = "/tmp/asfp8_build"
+_NOSPACE_ROOT = default_nospace_root()
 
 
 def _nospace_torch_lib():
     """Return a no-space path to torch/lib (via symlink if the real path has a space)."""
-    import torch.utils.cpp_extension as cpp
-    real = cpp.TORCH_LIB_PATH
-    if " " not in real:
-        return real
-    os.makedirs(_NOSPACE_ROOT, exist_ok=True)
-    link = os.path.join(_NOSPACE_ROOT, "torchlib")
-    try:
-        if os.path.islink(link):
-            os.unlink(link)
-        os.symlink(real, link)
-    except OSError:
-        return real
-    return link
+    return nospace_torch_lib(_NOSPACE_ROOT)
 
 
 def module():
@@ -61,20 +52,7 @@ def module():
 
     # cpp_extension needs the ninja *binary* on PATH, and ComfyUI-Desktop often
     # launches without homebrew/venv bins on it
-    if shutil.which("ninja") is None:
-        try:
-            import ninja  # ships a bundled `ninja` executable
-            bin_dir = getattr(ninja, "BIN_DIR", None) or os.path.join(
-                os.path.dirname(ninja.__file__), "data", "bin"
-            )
-            if os.path.isdir(bin_dir):
-                _env.prepend_path(bin_dir)
-        except Exception as e:
-            print(f"[fp8_ext] ninja not importable ({e!r}); fp8-native disabled.")
-            return None
-    if shutil.which("ninja") is None:
-        print("[fp8_ext] ninja binary not found on PATH; fp8-native disabled "
-              "(pip install ninja into the ComfyUI venv).")
+    if not ensure_ninja("[fp8_ext]", "fp8-native", which=shutil.which):
         return None
 
     try:
@@ -86,8 +64,8 @@ def module():
 
     here = os.path.dirname(os.path.abspath(__file__))
     src = os.path.join(here, "fp8_matmul2d.mm")
-    # per torch version: a build linked against another libtorch must not be reloaded
-    build_dir = os.path.join(_NOSPACE_ROOT, "ext-torch" + torch.__version__)
+    # per torch version, Python ABI, and source digest: never reload a stale or ABI-mismatched .so
+    build_dir = versioned_build_dir(_NOSPACE_ROOT, "ext", torch.__version__, src)
     os.makedirs(build_dir, exist_ok=True)
     _clear_stale_lock(build_dir, "[fp8_ext]")
 

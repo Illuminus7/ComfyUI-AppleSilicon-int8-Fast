@@ -41,6 +41,15 @@ def fp8_to_float_lut(dtype, device, out_dtype=torch.float32):
     return lut
 
 
+def as_uint8_view(t):
+    """Zero-copy uint8 view of any 1-byte-element tensor (contiguous or strided) on its own device."""
+    if t.is_contiguous():
+        return t.view(torch.uint8)
+    out = torch.empty(0, dtype=torch.uint8, device=t.device)
+    out.set_(t.untyped_storage(), t.storage_offset(), t.shape, t.stride())
+    return out
+
+
 def decode_fp8(t, out_dtype=torch.float32):
     """Decode an FP8 tensor to `out_dtype` on its own device (MPS-safe)."""
     device = t.device
@@ -50,8 +59,11 @@ def decode_fp8(t, out_dtype=torch.float32):
     if t.is_contiguous():
         idx = t.view(torch.uint8).to(torch.long)
     else:
-        # MPS can't .contiguous() an FP8 tensor, so do it on CPU
-        idx = t.cpu().contiguous().view(torch.uint8).to(torch.long).to(device)
+        # View raw bytes as uint8 on-device so .contiguous() stays on MPS without CPU bounce
+        try:
+            idx = as_uint8_view(t).contiguous().to(torch.long)
+        except Exception:
+            idx = t.cpu().contiguous().view(torch.uint8).to(torch.long).to(device)
     return lut[idx]
 
 
@@ -84,14 +96,20 @@ def on_first_model_load(fn):
     _first_load.append(fn)
 
 
-def _sweep():
+def _sweep(pairs=None):
+    target_pairs = _rebinds if pairs is None else pairs
     for mod in list(sys.modules.values()):
+        mname = getattr(mod, "__name__", "")
+        if mname == "_patches" or mname.startswith("_patches."):
+            continue
         try:
             items = list(vars(mod).items())
         except TypeError:
             continue
         for name, val in items:
-            for old, new in _rebinds:
+            if name.startswith("_orig"):
+                continue
+            for old, new in target_pairs:
                 if val is old:
                     setattr(mod, name, new)
 
@@ -103,4 +121,10 @@ def rebind_everywhere(old, new):
     if not _rebinds:
         on_first_model_load(_sweep)
     _rebinds.append((old, new))
-    _sweep()
+    _sweep([(old, new)])
+
+
+def unrebind_everywhere(old, new):
+    """Undo a previous `rebind_everywhere(old, new)` without leaving stale entries."""
+    _rebinds[:] = [(o, n) for o, n in _rebinds if not (o is old and n is new)]
+    _sweep([(new, old)])

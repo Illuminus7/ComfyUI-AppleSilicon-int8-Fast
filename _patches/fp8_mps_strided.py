@@ -40,6 +40,8 @@ def _needs_fallback(dtype):
 
 
 def _wrap(orig, dtypes=_FP8):
+    from ._common import as_uint8_view
+
     def method(self, *args, **kwargs):
         if self.dtype in dtypes and self.device.type == "mps":
             try:
@@ -47,6 +49,12 @@ def _wrap(orig, dtypes=_FP8):
             except RuntimeError as e:
                 if "Float8" not in str(e):
                     raise  # a real error, not the MPS strided-fp8 limitation
+                # Keep pure byte copies/re-striding on MPS via a zero-copy uint8 alias
+                if isinstance(self, torch.Tensor):
+                    try:
+                        return orig(as_uint8_view(self), *args, **kwargs).view(self.dtype)
+                    except Exception:
+                        pass
                 return orig(self.cpu(), *args, **kwargs).to("mps")
         return orig(self, *args, **kwargs)
 

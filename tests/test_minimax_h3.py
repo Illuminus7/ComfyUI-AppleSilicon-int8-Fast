@@ -143,8 +143,14 @@ def test_sdpa_routes_unmasked_calls_to_the_kernel(H):
     ref = F.scaled_dot_product_attention(q.float(), k.float(), v.float(), enable_gqa=True)
     out = sdpa(q.to("mps"), k.to("mps"), v.to("mps"), enable_gqa=True)
     assert calls == [] and out.shape == (1, 8, 200, 128) and _err(out, ref) < 0.005
+    # Causal unmasked calls also route to the lossless causal flash kernel.
+    ref_causal = F.scaled_dot_product_attention(q.float(), q.float(), q.float(), is_causal=True)
+    out_causal = sdpa(q.to("mps"), q.to("mps"), q.to("mps"), is_causal=True)
+    assert calls == [] and out_causal.shape == (1, 8, 200, 128) and _err(out_causal, ref_causal) < 0.005
+    # Masked and fp32 calls still fall back to orig.
     sdpa(q.to("mps"), q.to("mps"), q.to("mps"), attn_mask=torch.zeros(200, 200, device="mps", dtype=torch.bfloat16))
-    sdpa(q.to("mps"), q.to("mps"), q.to("mps"), is_causal=True)
+    qf = q.to("mps", torch.float32)
+    sdpa(qf, qf, qf)
     assert calls == [True, False]
 
 

@@ -37,24 +37,25 @@ _IM2COL_2D_SRC = r"""
 #include <metal_stdlib>
 using namespace metal;
 kernel void im2col_2d(
-    device const @T@* X     [[buffer(0)]],
-    device @T@*       Atile [[buffer(1)]],
-    device const int* PRM   [[buffer(2)]],
+    device const @T@*  X     [[buffer(0)]],
+    device @T@*        Atile [[buffer(1)]],
+    constant long*     PRM   [[buffer(2)]],
     uint gid [[thread_position_in_grid]])
 {
-    const int Cin=PRM[1], H=PRM[2], W=PRM[3], kh=PRM[4], kw=PRM[5];
-    const int sH=PRM[6], sW=PRM[7], pH=PRM[8], pW=PRM[9];
-    const int Hout=PRM[10], Wout=PRM[11], K=PRM[12], p0=PRM[13], rows=PRM[14];
-    const uint total = uint(rows) * uint(K);
-    if (gid >= total) return;
-    const int r=int(gid)/K, kk=int(gid)%K, pix=p0+r;
+    const int Cin=int(PRM[1]), H=int(PRM[2]), W=int(PRM[3]), kh=int(PRM[4]), kw=int(PRM[5]);
+    const int sH=int(PRM[6]), sW=int(PRM[7]), pH=int(PRM[8]), pW=int(PRM[9]);
+    const int Hout=int(PRM[10]), Wout=int(PRM[11]), K=int(PRM[12]), p0=int(PRM[13]), rows=int(PRM[14]);
+    const ulong total = ulong(rows) * ulong(K);
+    const ulong g = ulong(gid);
+    if (g >= total) return;
+    const int r=int(g/ulong(K)), kk=int(g%ulong(K)), pix=p0+r;
     const int ow=pix%Wout, oh=(pix/Wout)%Hout, n=pix/(Wout*Hout);
     const int kj=kk%kw, ki=(kk/kw)%kh, c=kk/(kh*kw);
     const int ih=oh*sH+ki-pH, iw=ow*sW+kj-pW;
     @T@ v=@T@(0);
     if (ih>=0 && ih<H && iw>=0 && iw<W)
         v = X[(((ulong(n)*Cin + c)*H + ih)*W + iw)];
-    Atile[gid]=v;
+    Atile[g]=v;
 }
 """
 
@@ -63,21 +64,34 @@ _GEMM_SRC = r"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
-constant constexpr int BM = 64, BN = 64, NSG = 4;
+constant constexpr int BM = 64, BN = 64, NSG = 4, GM = 32;
+
+inline void conv_swizzle(int tgid_x, int M, int N, thread int& m0, thread int& n0) {
+    const int tiles_m = (M + BM - 1) / BM;
+    const int tiles_n = (N + BN - 1) / BN;
+    const int per = GM * tiles_n;
+    const int first = (tgid_x / per) * GM;
+    const int t = tgid_x % per;
+    const int gsz = min(GM, tiles_m - first);
+    n0 = (t / gsz) * BN;
+    m0 = (first + t % gsz) * BM;
+}
+
 kernel void gemm_nt_bias(
-    device @T@*       A    [[buffer(0)]],
-    device @T@*       Bw   [[buffer(1)]],
-    device float*     BIAS [[buffer(2)]],
-    device @T@*       OUT  [[buffer(3)]],
-    device const int* PRM  [[buffer(4)]],
+    device @T@*         A    [[buffer(0)]],
+    device @T@*         Bw   [[buffer(1)]],
+    device const float* BIAS [[buffer(2)]],
+    device @T@*         OUT  [[buffer(3)]],
+    constant long*      PRM  [[buffer(4)]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
-    const int M=PRM[0], N=PRM[1], K=PRM[2], has_bias=PRM[3];
-    const int m0=int(tgid.x)*BM, n0=int(tgid.y)*BN;
+    const int M=int(PRM[0]), N=int(PRM[1]), K=int(PRM[2]), has_bias=int(PRM[3]);
+    int m0, n0;
+    conv_swizzle(int(tgid.x), M, N, m0, n0);
     if (m0>=M || n0>=N) return;
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, static_cast<int>(dynamic_extent), false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<NSG>> op;
     auto mA = tensor<device @T@, dextents<int,2>, tensor_inline>(
                   A  + ulong(m0)*K, dextents<int,2>{K, min(BM, M-m0)}, array<int,2>{1, K});
@@ -86,17 +100,25 @@ kernel void gemm_nt_bias(
     using AT = __tensor_ops_detail::__remove_addrspace_t<decltype(mA)>;
     using BT = __tensor_ops_detail::__remove_addrspace_t<decltype(mB)>;
     auto cC = op.get_destination_cooperative_tensor<AT, BT, float>();
-    for (uint16_t i=0;i<cC.get_capacity();++i) if (cC.is_valid_element(i)) cC[i]=0.0f;
     op.run(mA, mB, cC);
-    device @T@* Cb = OUT + ulong(m0)*N + n0;
+    if (has_bias) {
+        #pragma clang loop unroll(full)
+        for (uint16_t i=0;i<cC.get_capacity();++i){
+            if(!cC.is_valid_element(i)) continue;
+            auto idx=cC.get_multidimensional_index(i);
+            const int r=int(idx[1]), c=int(idx[0]);
+            if(m0+r>=M || n0+c>=N) continue;
+            cC[i] += BIAS[n0+c];
+        }
+    }
+    device @T@* __restrict Cb = OUT + ulong(m0)*N + n0;
+    #pragma clang loop unroll(full)
     for (uint16_t i=0;i<cC.get_capacity();++i){
         if(!cC.is_valid_element(i)) continue;
         auto idx=cC.get_multidimensional_index(i);
         const int r=int(idx[1]), c=int(idx[0]);
         if(m0+r>=M || n0+c>=N) continue;
-        float y=cC[i];
-        if(has_bias) y += BIAS[n0+c];
-        Cb[ulong(r)*N + c] = @T@(y);
+        Cb[ulong(r)*N + c] = @T@(cC[i]);
     }
 }
 
@@ -105,20 +127,21 @@ kernel void gemm_nt_bias(
 // staging buffer + the .permute().contiguous() copy. Unifies 2D/3D: for 2D pass Dout=1.
 // PRM: [M, N, K, has_bias, p0, Cout, Dout, Hout, Wout]
 kernel void gemm_nt_bias_scatter(
-    device @T@*       A    [[buffer(0)]],
-    device @T@*       Bw   [[buffer(1)]],
-    device float*     BIAS [[buffer(2)]],
-    device @T@*       OUT  [[buffer(3)]],
-    device const int* PRM  [[buffer(4)]],
+    device @T@*         A    [[buffer(0)]],
+    device @T@*         Bw   [[buffer(1)]],
+    device const float* BIAS [[buffer(2)]],
+    device @T@*         OUT  [[buffer(3)]],
+    constant long*      PRM  [[buffer(4)]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
-    const int M=PRM[0], N=PRM[1], K=PRM[2], has_bias=PRM[3];
-    const int p0=PRM[4], Cout=PRM[5], Dout=PRM[6], Hout=PRM[7], Wout=PRM[8];
-    const int m0=int(tgid.x)*BM, n0=int(tgid.y)*BN;
+    const int M=int(PRM[0]), N=int(PRM[1]), K=int(PRM[2]), has_bias=int(PRM[3]);
+    const int p0=int(PRM[4]), Cout=int(PRM[5]), Dout=int(PRM[6]), Hout=int(PRM[7]), Wout=int(PRM[8]);
+    int m0, n0;
+    conv_swizzle(int(tgid.x), M, N, m0, n0);
     if (m0>=M || n0>=N) return;
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, static_cast<int>(dynamic_extent), false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<NSG>> op;
     auto mA = tensor<device @T@, dextents<int,2>, tensor_inline>(
                   A  + ulong(m0)*K, dextents<int,2>{K, min(BM, M-m0)}, array<int,2>{1, K});
@@ -127,9 +150,19 @@ kernel void gemm_nt_bias_scatter(
     using AT = __tensor_ops_detail::__remove_addrspace_t<decltype(mA)>;
     using BT = __tensor_ops_detail::__remove_addrspace_t<decltype(mB)>;
     auto cC = op.get_destination_cooperative_tensor<AT, BT, float>();
-    for (uint16_t i=0;i<cC.get_capacity();++i) if (cC.is_valid_element(i)) cC[i]=0.0f;
     op.run(mA, mB, cC);
+    if (has_bias) {
+        #pragma clang loop unroll(full)
+        for (uint16_t i=0;i<cC.get_capacity();++i){
+            if(!cC.is_valid_element(i)) continue;
+            auto idx=cC.get_multidimensional_index(i);
+            const int r=int(idx[1]), col=int(idx[0]);
+            if(m0+r>=M || n0+col>=N) continue;
+            cC[i] += BIAS[n0+col];
+        }
+    }
     const int HW = Hout*Wout, DHW = Dout*HW;
+    #pragma clang loop unroll(full)
     for (uint16_t i=0;i<cC.get_capacity();++i){
         if(!cC.is_valid_element(i)) continue;
         auto idx=cC.get_multidimensional_index(i);
@@ -141,9 +174,7 @@ kernel void gemm_nt_bias_scatter(
         const int od = (pix / HW) % Dout;
         const int n  = pix / DHW;
         const int c  = n0 + col;
-        float y=cC[i];
-        if(has_bias) y += BIAS[c];
-        OUT[ ((((ulong(n)*Cout + c)*Dout + od)*Hout + oh)*Wout + ow) ] = @T@(y);
+        OUT[ ((((ulong(n)*Cout + c)*Dout + od)*Hout + oh)*Wout + ow) ] = @T@(cC[i]);
     }
 }
 """
@@ -152,20 +183,21 @@ _IM2COL_3D_SRC = r"""
 #include <metal_stdlib>
 using namespace metal;
 kernel void im2col_3d(
-    device const @T@* X     [[buffer(0)]],
-    device @T@*       Atile [[buffer(1)]],
-    device const int* PRM   [[buffer(2)]],
+    device const @T@*  X     [[buffer(0)]],
+    device @T@*        Atile [[buffer(1)]],
+    constant long*     PRM   [[buffer(2)]],
     uint gid [[thread_position_in_grid]])
 {
-    const int Cin=PRM[1], D=PRM[2], H=PRM[3], W=PRM[4];
-    const int kd=PRM[5], kh=PRM[6], kw=PRM[7];
-    const int sD=PRM[8], sH=PRM[9], sW=PRM[10];
-    const int pD=PRM[11], pH=PRM[12], pW=PRM[13];
-    const int Dout=PRM[14], Hout=PRM[15], Wout=PRM[16];
-    const int K=PRM[17], p0=PRM[18], rows=PRM[19];
-    const uint total = uint(rows) * uint(K);
-    if (gid >= total) return;
-    const int r=int(gid)/K, kk=int(gid)%K, pix=p0+r;
+    const int Cin=int(PRM[1]), D=int(PRM[2]), H=int(PRM[3]), W=int(PRM[4]);
+    const int kd=int(PRM[5]), kh=int(PRM[6]), kw=int(PRM[7]);
+    const int sD=int(PRM[8]), sH=int(PRM[9]), sW=int(PRM[10]);
+    const int pD=int(PRM[11]), pH=int(PRM[12]), pW=int(PRM[13]);
+    const int Dout=int(PRM[14]), Hout=int(PRM[15]), Wout=int(PRM[16]);
+    const int K=int(PRM[17]), p0=int(PRM[18]), rows=int(PRM[19]);
+    const ulong total = ulong(rows) * ulong(K);
+    const ulong g = ulong(gid);
+    if (g >= total) return;
+    const int r=int(g/ulong(K)), kk=int(g%ulong(K)), pix=p0+r;
     const int ow=pix%Wout, oh=(pix/Wout)%Hout, od=(pix/(Wout*Hout))%Dout;
     const int n=pix/(Wout*Hout*Dout);
     const int kj=kk%kw, ki=(kk/kw)%kh, kt=(kk/(kw*kh))%kd, c=kk/(kd*kh*kw);
@@ -173,7 +205,7 @@ kernel void im2col_3d(
     @T@ v=@T@(0);
     if (id_>=0 && id_<D && ih>=0 && ih<H && iw>=0 && iw<W)
         v = X[((((ulong(n)*Cin + c)*D + id_)*H + ih)*W + iw)];
-    Atile[gid]=v;
+    Atile[g]=v;
 }
 """
 
@@ -210,8 +242,9 @@ def _out_hw(H, W, kh, kw, s, p):
 def _im2col_2d_tile(x, A_tile, kh, kw, s, p, Hout, Wout, p0, rows):
     N, Cin, H, W = x.shape
     K = Cin * kh * kw
-    prm = torch.tensor([N, Cin, H, W, kh, kw, s[0], s[1], p[0], p[1],
-                        Hout, Wout, K, p0, rows], dtype=torch.int32, device=x.device)
+    prm = [int(N), int(Cin), int(H), int(W), int(kh), int(kw),
+           int(s[0]), int(s[1]), int(p[0]), int(p[1]),
+           int(Hout), int(Wout), int(K), int(p0), int(rows)]
     total = rows * K
     threads, group = _grid1d(total)
     _lib(x.dtype).im2col_2d(x.contiguous(), A_tile, prm, threads=threads, group_size=group)
@@ -227,9 +260,9 @@ def _out_dhw(D, H, W, kd, kh, kw, s, p):
 def _im2col_3d_tile(x, A_tile, kd, kh, kw, s, p, Dout, Hout, Wout, p0, rows):
     N, Cin, D, H, W = x.shape
     K = Cin * kd * kh * kw
-    prm = torch.tensor([N, Cin, D, H, W, kd, kh, kw, s[0], s[1], s[2],
-                        p[0], p[1], p[2], Dout, Hout, Wout, K, p0, rows],
-                       dtype=torch.int32, device=x.device)
+    prm = [int(N), int(Cin), int(D), int(H), int(W), int(kd), int(kh), int(kw),
+           int(s[0]), int(s[1]), int(s[2]), int(p[0]), int(p[1]), int(p[2]),
+           int(Dout), int(Hout), int(Wout), int(K), int(p0), int(rows)]
     total = rows * K
     threads, group = _grid1d(total)
     _lib(x.dtype).im2col_3d(x.contiguous(), A_tile, prm, threads=threads, group_size=group)
@@ -246,6 +279,14 @@ def _im2col_2d_full(x, kh, kw, s, p):
     return A
 
 
+def _prep_bias(bias, device):
+    if bias is None:
+        return None
+    if bias.device != device or bias.dtype != torch.float32:
+        return bias.to(device=device, dtype=torch.float32).contiguous()
+    return bias if bias.is_contiguous() else bias.contiguous()
+
+
 def _gemm_nt_bias(A, Bw, bias, out=None):
     """OUT[M,N] = A[M,K] @ Bw[N,K]^T + bias, into `out` if given, else a fresh tensor."""
     M, K = A.shape
@@ -253,15 +294,14 @@ def _gemm_nt_bias(A, Bw, bias, out=None):
     if out is None:
         out = torch.empty(M, N, device=A.device, dtype=A.dtype)
     has_bias = 1 if bias is not None else 0
-    bias_buf = bias.float().contiguous() if bias is not None else torch.zeros(1, device=A.device)
-    prm = torch.tensor([M, N, K, has_bias], dtype=torch.int32, device=A.device)
+    bias_buf = _prep_bias(bias, A.device) if bias is not None else A
+    prm = [int(M), int(N), int(K), int(has_bias)]
     BM = BN = 64
     NSG = 4
-    gx = (M + BM - 1) // BM
-    gy = (N + BN - 1) // BN
+    ntiles = ((M + BM - 1) // BM) * ((N + BN - 1) // BN)
     _lib(A.dtype).gemm_nt_bias(
         A.contiguous(), Bw.contiguous(), bias_buf, out, prm,
-        threads=(gx * NSG * 32, gy, 1), group_size=(NSG * 32, 1, 1),
+        threads=(ntiles * NSG * 32, 1, 1), group_size=(NSG * 32, 1, 1),
     )
     return out
 
@@ -279,16 +319,15 @@ def _gemm_nt_bias_scatter(A, Bw, bias, out, p0, Cout, Dout, Hout, Wout):
     M, K = A.shape
     N = Bw.shape[0]
     has_bias = 1 if bias is not None else 0
-    bias_buf = bias.float().contiguous() if bias is not None else torch.zeros(1, device=A.device)
-    prm = torch.tensor([M, N, K, has_bias, p0, Cout, Dout, Hout, Wout],
-                       dtype=torch.int32, device=A.device)
+    bias_buf = _prep_bias(bias, A.device) if bias is not None else A
+    prm = [int(M), int(N), int(K), int(has_bias),
+           int(p0), int(Cout), int(Dout), int(Hout), int(Wout)]
     BM = BN = 64
     NSG = 4
-    gx = (M + BM - 1) // BM
-    gy = (N + BN - 1) // BN
+    ntiles = ((M + BM - 1) // BM) * ((N + BN - 1) // BN)
     _lib(A.dtype).gemm_nt_bias_scatter(
         A.contiguous(), Bw.contiguous(), bias_buf, out, prm,
-        threads=(gx * NSG * 32, gy, 1), group_size=(NSG * 32, 1, 1),
+        threads=(ntiles * NSG * 32, 1, 1), group_size=(NSG * 32, 1, 1),
     )
     return out
 
@@ -320,7 +359,7 @@ def _fallback_conv(x, weight, bias, stride, padding, dilation, groups):
 def conv_im2col(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     # total and never-raising, so direct callers need no guard of their own
     rank = weight.dim() - 2          # 2 -> conv2d, 3 -> conv3d
-    if rank not in (2, 3) or not _supported(x, weight, dilation, groups, x.dtype):
+    if rank not in (2, 3) or isinstance(padding, str) or not _supported(x, weight, dilation, groups, x.dtype):
         return _fallback_conv(x, weight, bias, stride, padding, dilation, groups)
     try:
         if rank == 2:
@@ -333,16 +372,22 @@ def conv_im2col(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)
 
 def _conv2d_im2col_checked(x, weight, bias, stride, padding, dilation, groups):
     # re-asserted for direct callers: the output-size math below assumes both
-    assert groups == 1 and weight.dim() == 4
+    assert groups == 1 and weight.dim() == 4 and not isinstance(padding, str)
     s = (stride, stride) if isinstance(stride, int) else tuple(stride)
     p = (padding, padding) if isinstance(padding, int) else tuple(padding)
     dil = (dilation, dilation) if isinstance(dilation, int) else tuple(dilation)
     assert all(d == 1 for d in dil), "dilation!=1 not supported"
     N, Cin, H, W = x.shape
-    Cout, _, kh, kw = weight.shape
+    Cout, Cin_w, kh, kw = weight.shape
+    assert Cin == Cin_w, "channel mismatch"
     Hout, Wout = _out_hw(H, W, kh, kw, s, p)   # dilation==1, so the formula omits it
+    assert Hout >= 0 and Wout >= 0, "invalid output size"
     P, K = N * Hout * Wout, Cin * kh * kw
+    if P == 0 or Cout == 0:
+        return torch.empty(N, Cout, Hout, Wout, device=x.device, dtype=x.dtype)
+    xc = x.contiguous()
     Wmat = weight.reshape(Cout, K).contiguous()
+    bias_f = _prep_bias(bias, x.device)
     tile_p = max(1, min(P, _TILE_BYTES // (K * x.element_size())))
     A_tile = torch.empty(tile_p, K, device=x.device, dtype=x.dtype)
     if _scatter_on():
@@ -350,30 +395,36 @@ def _conv2d_im2col_checked(x, weight, bias, stride, padding, dilation, groups):
         for p0 in range(0, P, tile_p):
             rows = min(tile_p, P - p0)
             view = A_tile[:rows]
-            _im2col_2d_tile(x, view, kh, kw, s, p, Hout, Wout, p0, rows)
-            _gemm_nt_bias_scatter(view, Wmat, bias, out, p0, Cout, 1, Hout, Wout)
+            _im2col_2d_tile(xc, view, kh, kw, s, p, Hout, Wout, p0, rows)
+            _gemm_nt_bias_scatter(view, Wmat, bias_f, out, p0, Cout, 1, Hout, Wout)
         return out
     out_flat = torch.empty(P, Cout, device=x.device, dtype=x.dtype)
     for p0 in range(0, P, tile_p):
         rows = min(tile_p, P - p0)
         view = A_tile[:rows]
-        _im2col_2d_tile(x, view, kh, kw, s, p, Hout, Wout, p0, rows)
-        _gemm_nt_bias(view, Wmat, bias, out=out_flat[p0:p0 + rows])
+        _im2col_2d_tile(xc, view, kh, kw, s, p, Hout, Wout, p0, rows)
+        _gemm_nt_bias(view, Wmat, bias_f, out=out_flat[p0:p0 + rows])
     # [P,Cout] -> [N,Hout,Wout,Cout] -> [N,Cout,Hout,Wout]
     return out_flat.reshape(N, Hout, Wout, Cout).permute(0, 3, 1, 2).contiguous()
 
 
 def _conv3d_im2col_checked(x, weight, bias, stride, padding, dilation, groups):
-    assert groups == 1 and weight.dim() == 5
+    assert groups == 1 and weight.dim() == 5 and not isinstance(padding, str)
     s = (stride,) * 3 if isinstance(stride, int) else tuple(stride)
     p = (padding,) * 3 if isinstance(padding, int) else tuple(padding)
     dil = (dilation,) * 3 if isinstance(dilation, int) else tuple(dilation)
     assert all(d == 1 for d in dil), "dilation!=1 not supported"
     N, Cin, D, H, W = x.shape
-    Cout, _, kd, kh, kw = weight.shape
+    Cout, Cin_w, kd, kh, kw = weight.shape
+    assert Cin == Cin_w, "channel mismatch"
     Dout, Hout, Wout = _out_dhw(D, H, W, kd, kh, kw, s, p)
+    assert Dout >= 0 and Hout >= 0 and Wout >= 0, "invalid output size"
     P, K = N * Dout * Hout * Wout, Cin * kd * kh * kw
+    if P == 0 or Cout == 0:
+        return torch.empty(N, Cout, Dout, Hout, Wout, device=x.device, dtype=x.dtype)
+    xc = x.contiguous()
     Wmat = weight.reshape(Cout, K).contiguous()
+    bias_f = _prep_bias(bias, x.device)
     tile_p = max(1, min(P, _TILE_BYTES // (K * x.element_size())))
     A_tile = torch.empty(tile_p, K, device=x.device, dtype=x.dtype)
     if _scatter_on():
@@ -381,15 +432,15 @@ def _conv3d_im2col_checked(x, weight, bias, stride, padding, dilation, groups):
         for p0 in range(0, P, tile_p):
             rows = min(tile_p, P - p0)
             view = A_tile[:rows]
-            _im2col_3d_tile(x, view, kd, kh, kw, s, p, Dout, Hout, Wout, p0, rows)
-            _gemm_nt_bias_scatter(view, Wmat, bias, out, p0, Cout, Dout, Hout, Wout)
+            _im2col_3d_tile(xc, view, kd, kh, kw, s, p, Dout, Hout, Wout, p0, rows)
+            _gemm_nt_bias_scatter(view, Wmat, bias_f, out, p0, Cout, Dout, Hout, Wout)
         return out
     out_flat = torch.empty(P, Cout, device=x.device, dtype=x.dtype)
     for p0 in range(0, P, tile_p):
         rows = min(tile_p, P - p0)
         view = A_tile[:rows]
-        _im2col_3d_tile(x, view, kd, kh, kw, s, p, Dout, Hout, Wout, p0, rows)
-        _gemm_nt_bias(view, Wmat, bias, out=out_flat[p0:p0 + rows])
+        _im2col_3d_tile(xc, view, kd, kh, kw, s, p, Dout, Hout, Wout, p0, rows)
+        _gemm_nt_bias(view, Wmat, bias_f, out=out_flat[p0:p0 + rows])
     # [P,Cout] -> [N,Dout,Hout,Wout,Cout] -> [N,Cout,Dout,Hout,Wout]
     return out_flat.reshape(N, Dout, Hout, Wout, Cout).permute(0, 4, 1, 2, 3).contiguous()
 
@@ -412,16 +463,15 @@ def _mode():
     return _env.get("ASFP8_CONV_IM2COL", "3d").strip().lower()
 
 
+def _im2col_allowed():
+    if _env.get("ASFP8_CONV_IM2COL") is not None:
+        return True
+    from . import _caps
+    return _caps.has_tensor_ops_matmul2d()
+
+
 def _gate():
-    mode = _mode()
-    if mode in _CONV_OFF:
-        return False
-    # an explicit mode forces it on; the wrapper still falls back per call
-    if _env.get("ASFP8_CONV_IM2COL") is None:
-        from . import _caps
-        if not _caps.has_tensor_ops_matmul2d():
-            return False
-    return True
+    return _mode() not in _CONV_OFF
 
 
 def _wanted_ranks():
@@ -440,13 +490,27 @@ def _single_frame_conv3d(x, weight, bias, stride, padding, dilation, groups):
     kernel's time taps (one for comfy's causal_zero single-image decode): MPS conv2d runs
     these ~10x faster than conv3d, or than the im2col path at full VAE resolution."""
     s, p, d = ((v,) * 3 if isinstance(v, int) else tuple(v) for v in (stride, padding, dilation))
+    conv2d = _orig_conv2d if _orig_conv2d is not None else F.conv2d
     out = None
     for t in range(weight.shape[2]):
         # contiguous: MPS conv2d returns garbage for a few-output-channel weight that is a
         # strided view at a storage offset, which is what comfy's causal_zero slice passes
-        y = _orig_conv2d(x[:, :, t], weight[:, :, t].contiguous(), bias if t == 0 else None, s[1:], p[1:], d[1:], groups)
+        y = conv2d(x[:, :, t], weight[:, :, t].contiguous(), bias if t == 0 else None, s[1:], p[1:], d[1:], groups)
         out = y if out is None else out.add_(y)
     return out.unsqueeze(2)
+
+
+def _kt1_conv3d(x, weight, bias, stride, padding, dilation, groups):
+    """Multi-frame conv3d with temporal kernel kt == 1 and no temporal padding -> batched MPS conv2d.
+    Exact across all Apple Silicon chips (M1-M5), groups, and spatial dilations."""
+    s, p, d = ((v,) * 3 if isinstance(v, int) else tuple(v) for v in (stride, padding, dilation))
+    conv2d = _orig_conv2d if _orig_conv2d is not None else F.conv2d
+    xt = x[:, :, ::s[0]] if s[0] > 1 else x
+    N, Cin, T_out, H, W = xt.shape
+    x2 = xt.permute(0, 2, 1, 3, 4).reshape(N * T_out, Cin, H, W)
+    y2 = conv2d(x2, weight[:, :, 0].contiguous(), bias, s[1:], p[1:], d[1:], groups)
+    _, Cout, Hout, Wout = y2.shape
+    return y2.reshape(N, T_out, Cout, Hout, Wout).permute(0, 2, 1, 3, 4).contiguous()
 
 
 def _make_wrap(orig, rank):
@@ -454,11 +518,15 @@ def _make_wrap(orig, rank):
     def conv(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         try:
             if (rank == 3 and x.device.type == "mps" and x.dim() == 5 and weight.dim() == 5
-                    and x.shape[2] == weight.shape[2] and not isinstance(padding, str)
+                    and not isinstance(padding, str)
                     and (padding if isinstance(padding, int) else padding[0]) == 0
                     and (dilation if isinstance(dilation, int) else dilation[0]) == 1):
-                return _single_frame_conv3d(x, weight, bias, stride, padding, dilation, groups)
-            if weight.dim() - 2 == rank and _supported(x, weight, dilation, groups, x.dtype):
+                if x.shape[2] == weight.shape[2]:
+                    return _single_frame_conv3d(x, weight, bias, stride, padding, dilation, groups)
+                if weight.shape[2] == 1 and x.shape[2] > 0:
+                    return _kt1_conv3d(x, weight, bias, stride, padding, dilation, groups)
+            if (weight.dim() - 2 == rank and _im2col_allowed()
+                    and _supported(x, weight, dilation, groups, x.dtype)):
                 return conv_im2col(x, weight, bias, stride, padding, dilation, groups)
         except Exception as e:
             print(f"{TAG} conv{rank}d fell back ({e!r})")

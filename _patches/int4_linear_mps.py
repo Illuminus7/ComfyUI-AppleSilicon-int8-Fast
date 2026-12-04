@@ -16,8 +16,10 @@ TAG = "[AppleSilicon-int8-Fast/int4_linear]"
 _installed = False
 _patched = False
 _orig = None
+_wrapped = None
 _kernel = None
 _kernel_tried = False
+_hadamard_cache = {}
 
 
 def _load_kernel():
@@ -41,14 +43,41 @@ def _load_kernel():
     return _kernel
 
 
-def _w4a8_kernel_linear(x_rot_2d, qweight, wscales, bias, kernel):
-    absmax = x_rot_2d.float().abs().amax(dim=-1).clamp(min=1e-10)
-    x_scale = absmax / 127.0
-    qx = torch.round(x_rot_2d.float() / x_scale.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+def _cached_hadamard(mod, convrot_groupsize, device, dtype):
+    key = (id(mod), int(convrot_groupsize), str(device), dtype)
+    h = _hadamard_cache.get(key)
+    if h is None:
+        h = mod._build_hadamard(convrot_groupsize, device=device, dtype=dtype)
+        if len(_hadamard_cache) >= 16:
+            _hadamard_cache.clear()
+        _hadamard_cache[key] = h
+    return h
+
+
+def _try_fused_rotq(x2d, convrot_groupsize):
+    """Fused ConvRot H256 + rowwise int8 quantize via the int8 Metal shader when eligible."""
+    if convrot_groupsize != 256 or x2d.shape[-1] % 256 != 0 or x2d.numel() == 0:
+        return None
+    try:
+        from . import int8_linear_kernel_mps as I
+        if x2d.dtype not in I._SUFFIX or not I._int8_ready():
+            return None
+        return I._quantize_activation(x2d.contiguous(), True)
+    except Exception:
+        return None
+
+
+def _w4a8_kernel_linear(x_rot_2d, qweight, wscales, bias, kernel, *, prequant=None):
+    if prequant is not None:
+        qx, x_scale = prequant
+    else:
+        absmax = x_rot_2d.float().abs().amax(dim=-1).clamp(min=1e-10)
+        x_scale = absmax / 127.0
+        qx = torch.round(x_rot_2d.float() / x_scale.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
     b = bias.to(device=x_rot_2d.device, dtype=torch.bfloat16).contiguous() if bias is not None else None
     y = kernel.i8i4_linear_fused_nt(
         qx.contiguous(), qweight.contiguous(),
-        x_scale.contiguous(), wscales.float().contiguous(), b,
+        x_scale.contiguous(), wscales.to(device=x_rot_2d.device, dtype=torch.float32).contiguous(), b,
         x_rot_2d.shape[-1], qweight.shape[0])
     return y if x_rot_2d.dtype == torch.bfloat16 else y.to(x_rot_2d.dtype)
 
@@ -108,8 +137,7 @@ def _verify():
 def _w4a16_linear_mps(x, qweight, wscales, bias, convrot_groupsize, mod):
     orig_shape = x.shape
     x2d = x.reshape(-1, orig_shape[-1])
-    h = mod._build_hadamard(convrot_groupsize, device=x2d.device, dtype=x2d.dtype)
-    x_rot = mod._rotate_activation(x2d, h, convrot_groupsize)
+    x_rot = None
 
     from . import _caps
     # deliberately no chip pre-filter, unlike int8/fp8: int4 is opt-in, so reaching a
@@ -118,7 +146,13 @@ def _w4a16_linear_mps(x, qweight, wscales, bias, convrot_groupsize, mod):
     kernel = _load_kernel() if _caps.kernel_ready("int4", _verify) else None
     if kernel is not None:
         try:
-            y = _w4a8_kernel_linear(x_rot, qweight, wscales, bias, kernel)
+            prequant = _try_fused_rotq(x2d, convrot_groupsize)
+            if prequant is not None:
+                y = _w4a8_kernel_linear(x2d, qweight, wscales, bias, kernel, prequant=prequant)
+            else:
+                h = _cached_hadamard(mod, convrot_groupsize, x2d.device, x2d.dtype)
+                x_rot = mod._rotate_activation(x2d, h, convrot_groupsize)
+                y = _w4a8_kernel_linear(x_rot, qweight, wscales, bias, kernel)
             return y.reshape(*orig_shape[:-1], qweight.shape[0])
         except Exception as e:
             # latch off: verification already passed, so this recurs on every later layer
@@ -126,6 +160,9 @@ def _w4a16_linear_mps(x, qweight, wscales, bias, convrot_groupsize, mod):
                   f"rest of this session.")
             _caps.mark_kernel_failed("int4")
 
+    if x_rot is None:
+        h = _cached_hadamard(mod, convrot_groupsize, x2d.device, x2d.dtype)
+        x_rot = mod._rotate_activation(x2d, h, convrot_groupsize)
     w = _unpack_int4_signed_fast(qweight, x2d.dtype)
     w = w * wscales.to(device=w.device, dtype=x2d.dtype).reshape(-1, 1)
     b = bias.to(device=x2d.device, dtype=x2d.dtype) if bias is not None else None
@@ -134,7 +171,7 @@ def _w4a16_linear_mps(x, qweight, wscales, bias, convrot_groupsize, mod):
 
 
 def install():
-    global _installed, _patched, _orig
+    global _installed, _patched, _orig, _wrapped
     if _installed:
         return
     _installed = True
@@ -149,22 +186,38 @@ def install():
         print(f"{TAG} comfy-kitchen has no ConvRot W4A4 layout (too old) — skipping.")
         return
 
+    from ._common import rebind_everywhere
     _orig = ck_convrot.convrot_w4a4_linear
 
     def convrot_w4a4_linear_mps(x, qweight, wscales, bias=None, convrot_groupsize=256,
                                 quant_group_size=64, linear_dtype="int4"):
-        if x.device.type != "mps":
+        if (x.device.type != "mps"
+                or qweight.device.type != "mps"
+                or wscales.device.type != "mps"
+                or linear_dtype not in ("int4", "int8")
+                or quant_group_size != 64
+                or qweight.dim() != 2
+                or x.numel() == 0
+                or x.shape[-1] != qweight.shape[-1] * 2
+                or x.shape[-1] % convrot_groupsize != 0
+                or wscales.numel() != qweight.shape[0]):
             return _orig(x, qweight, wscales, bias=bias, convrot_groupsize=convrot_groupsize,
                          quant_group_size=quant_group_size, linear_dtype=linear_dtype)
         return _w4a16_linear_mps(x, qweight, wscales, bias, convrot_groupsize, ck_eager)
 
+    _wrapped = convrot_w4a4_linear_mps
     ck_convrot.convrot_w4a4_linear = convrot_w4a4_linear_mps
+    rebind_everywhere(_orig, convrot_w4a4_linear_mps)
     _patched = True
     print(f"{TAG} ConvRot W4A4 (int4) Linear on MPS -> W4A16 rotated-basis fast path.")
 
 
 def uninstall():
-    global _patched
+    global _patched, _wrapped
     if _patched and _orig is not None:
+        from ._common import unrebind_everywhere
         sys.modules["comfy_kitchen.tensor.convrot_w4a4"].convrot_w4a4_linear = _orig
+        if _wrapped is not None:
+            unrebind_everywhere(_orig, _wrapped)
+            _wrapped = None
         _patched = False

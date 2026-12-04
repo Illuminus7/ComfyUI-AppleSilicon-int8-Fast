@@ -13,7 +13,7 @@ import sys
 import torch
 
 from . import _caps
-from ._common import FP8_DTYPES, decode_fp8, native_fp8
+from ._common import FP8_DTYPES, as_uint8_view, decode_fp8, native_fp8
 
 TAG = "[AppleSilicon-int8-Fast/comfy_kitchen]"
 
@@ -46,31 +46,43 @@ constant float E2M1[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
                            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
 
 inline float e4m3(uchar u) {
+  if ((u & 0x7Fu) == 0x7Fu) return NAN;
   const uint e = (u >> 3) & 15, m = u & 7;
   const float v = e ? ldexp(1.0f + float(m) / 8.0f, int(e) - 7) : ldexp(float(m) / 8.0f, -6);
   return (u & 128) ? -v : v;
 }
 
-// one thread per packed byte -> 2 outputs; block scales in cuBLAS' swizzled 128x4 tiles.
-// Rounding follows comfy_kitchen: scale = T(T(tensor_scale) * T(block_scale)), out = T(fp4 * scale)
+// One thread per 16-element NVFP4 block (8 packed bytes -> 16 outputs): reads the swizzled
+// 128x4 block scale once per block (8x fewer scale loads and index divs) and writes 4x vec4.
+// Rounding matches comfy_kitchen: scale = T(T(tensor_scale) * T(block_scale)), out = T(fp4 * scale).
 template <typename T>
 inline void dequant(const device uchar* q, const device float* ts, const device uchar* bs, device T* out,
-                    uint C, uint n_cb, uint hi_first, uint i) {
-  const uint r = i / (C / 2), c = (i % (C / 2)) * 2;
-  const uint blk = c / 16, rb = r / 128, rr = r % 128, cb = blk / 4;
-  const uchar sb = bs[(rb * n_cb + cb) * 512 + (rr % 32) * 16 + (rr / 32) * 4 + blk % 4];
-  const T scale = T(float(T(ts[0])) * float(T(e4m3(sb))));
-  const uchar b = q[i];
-  const uchar first = hi_first ? (b >> 4) : (b & 15), second = hi_first ? (b & 15) : (b >> 4);
-  out[ulong(r) * C + c] = T(E2M1[first] * float(scale));
-  out[ulong(r) * C + c + 1] = T(E2M1[second] * float(scale));
+                    uint n_blk_row, uint n_cb, uint hi_first, uint bi) {
+  const uint r = bi / n_blk_row, blk = bi % n_blk_row;
+  const uint rb = r >> 7, rr = r & 127u, cb = blk >> 2;
+  const uchar sb = bs[(ulong(rb) * n_cb + cb) * 512ul + (rr & 31u) * 16u + (rr >> 5) * 4u + (blk & 3u)];
+  const float sf = float(T(float(T(ts[0])) * float(T(e4m3(sb)))));
+  const device uchar4* qp = (const device uchar4*)(q + ulong(bi) * 8ul);
+  const uchar4 b0 = qp[0], b1 = qp[1];
+  device vec<T, 4>* op = (device vec<T, 4>*)(out + ulong(bi) * 16ul);
+  #define UNPACK2(B, O) { \
+    const uchar f0 = hi_first ? ((B).x >> 4) : ((B).x & 15u), s0 = hi_first ? ((B).x & 15u) : ((B).x >> 4); \
+    const uchar f1 = hi_first ? ((B).y >> 4) : ((B).y & 15u), s1 = hi_first ? ((B).y & 15u) : ((B).y >> 4); \
+    const uchar f2 = hi_first ? ((B).z >> 4) : ((B).z & 15u), s2 = hi_first ? ((B).z & 15u) : ((B).z >> 4); \
+    const uchar f3 = hi_first ? ((B).w >> 4) : ((B).w & 15u), s3 = hi_first ? ((B).w & 15u) : ((B).w >> 4); \
+    op[O]     = vec<T, 4>(T(E2M1[f0] * sf), T(E2M1[s0] * sf), T(E2M1[f1] * sf), T(E2M1[s1] * sf)); \
+    op[(O)+1] = vec<T, 4>(T(E2M1[f2] * sf), T(E2M1[s2] * sf), T(E2M1[f3] * sf), T(E2M1[s3] * sf)); \
+  }
+  UNPACK2(b0, 0)
+  UNPACK2(b1, 2)
+  #undef UNPACK2
 }
 
 #define DQ(NAME, T) \
 kernel void NAME(const device uchar* q [[buffer(0)]], const device float* ts [[buffer(1)]], const device uchar* bs [[buffer(2)]], \
-                 device T* out [[buffer(3)]], constant uint& C [[buffer(4)]], constant uint& n_cb [[buffer(5)]], \
-                 constant uint& hi_first [[buffer(6)]], uint i [[thread_position_in_grid]]) { \
-  dequant<T>(q, ts, bs, out, C, n_cb, hi_first, i); \
+                 device T* out [[buffer(3)]], constant uint& n_blk_row [[buffer(4)]], constant uint& n_cb [[buffer(5)]], \
+                 constant uint& hi_first [[buffer(6)]], uint bi [[thread_position_in_grid]]) { \
+  dequant<T>(q, ts, bs, out, n_blk_row, n_cb, hi_first, bi); \
 }
 DQ(nvfp4_bf16, bfloat)
 DQ(nvfp4_f16, half)
@@ -84,10 +96,12 @@ _NVFP4_SUFFIX = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f
 def _nvfp4_mps(qx, per_tensor_scale, block_scales, output_type, hi_first):
     R, C = qx.shape[0], qx.shape[1] * 2
     out = torch.empty(R, C, device=qx.device, dtype=output_type)
-    n_cb = (C // 16 + 3) // 4
+    n_blk_row = C // 16
+    n_cb = (n_blk_row + 3) // 4
     getattr(_nvfp4_lib, "nvfp4_" + _NVFP4_SUFFIX[output_type])(
-        qx.contiguous(), per_tensor_scale.reshape(1).float(), block_scales.contiguous().view(torch.uint8), out,
-        C, n_cb, int(hi_first), threads=(qx.numel(), 1, 1))
+        qx.contiguous(), per_tensor_scale.to(device=qx.device, dtype=torch.float32).reshape(1),
+        as_uint8_view(block_scales).contiguous(), out,
+        n_blk_row, n_cb, int(hi_first), threads=(R * n_blk_row, 1, 1))
     return out
 
 
@@ -119,8 +133,10 @@ def _nvfp4_dequant(orig, cpu_path):
     """dequantize_nvfp4 on MPS through the shader; anything else keeps the CPU round-trip."""
     def dequantize_nvfp4(qx, per_tensor_scale, block_scales, output_type=torch.bfloat16, hi_first=True):
         from . import _caps
-        if (qx.device.type == "mps" and qx.dim() == 2 and qx.dtype == torch.uint8 and output_type in _NVFP4_SUFFIX
+        if (qx.device.type == "mps" and qx.dim() == 2 and qx.dtype == torch.uint8 and qx.numel() > 0
+                and qx.shape[1] % 8 == 0 and output_type in _NVFP4_SUFFIX
                 and per_tensor_scale.numel() == 1 and block_scales.element_size() == 1
+                and block_scales.device.type == "mps"
                 and _caps.kernel_ready("nvfp4_dequant", _nvfp4_verify(orig))):
             return _nvfp4_mps(qx, per_tensor_scale, block_scales, output_type, hi_first)
         return cpu_path(qx, per_tensor_scale, block_scales, output_type, hi_first)
@@ -157,7 +173,8 @@ def install():
 
     def dequantize_per_tensor_fp8(x, scale, output_type=torch.bfloat16):
         if x.device.type == "mps" and x.dtype in FP8_DTYPES:
-            return decode_fp8(x).to(output_type) * scale.to(output_type)
+            s = scale.to(device=x.device, dtype=output_type) if isinstance(scale, torch.Tensor) else scale
+            return decode_fp8(x, output_type) * s
         return orig_dequant(x, scale, output_type)
 
     def quantize_per_tensor_fp8(x, scale, output_type=torch.float8_e4m3fn):
@@ -165,7 +182,8 @@ def install():
             lp_max = (
                 qmod.F8_E4M3_MAX if output_type == torch.float8_e4m3fn else qmod.F8_E5M2_MAX
             )
-            temp = torch.clamp(x * (1.0 / scale).to(x.dtype), -lp_max, lp_max)
+            inv_scale = (1.0 / scale).to(device=x.device, dtype=x.dtype) if isinstance(scale, torch.Tensor) else (1.0 / scale)
+            temp = torch.clamp(x * inv_scale, -lp_max, lp_max)
             if native_fp8(output_type):
                 return temp.to(output_type)
             return temp.to("cpu").to(output_type).to(x.device)  # no MPS cast for this FP8 dtype
@@ -188,13 +206,16 @@ def install():
             setattr(mod, fname, wrapped)
         nvfp4_mxfp8.append(fname)
 
-    # to_blocked pads via a strided fp8 copy MPS has no kernel for. The dtype guard
-    # leaves MXFP8's uint8 E8M0 scales alone; patch every module resolving the name.
+    # to_blocked pads via a strided fp8 copy MPS has no kernel for. View the bytes as uint8
+    # so the padding + swizzle runs natively on MPS with zero CPU round-trip.
     orig_to_blocked = getattr(fumod, "to_blocked", None) if fumod is not None else None
     if orig_to_blocked is not None:
         def to_blocked(input_matrix, *args, **kwargs):
             if input_matrix.device.type == "mps" and input_matrix.dtype in FP8_DTYPES:
-                return orig_to_blocked(input_matrix.cpu(), *args, **kwargs).to(input_matrix.device)
+                try:
+                    return orig_to_blocked(as_uint8_view(input_matrix), *args, **kwargs).view(input_matrix.dtype)
+                except Exception:
+                    return orig_to_blocked(input_matrix.cpu(), *args, **kwargs).to(input_matrix.device)
             return orig_to_blocked(input_matrix, *args, **kwargs)
 
         for mod in (fumod, qmod, comfy_kitchen):

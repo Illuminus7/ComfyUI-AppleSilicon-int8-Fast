@@ -9,7 +9,7 @@ skip the decode instead.
 
 import torch
 
-from ._common import FP8_DTYPES, decode_fp8
+from ._common import FP8_DTYPES, as_uint8_view, decode_fp8
 from . import _env
 
 TAG = "[AppleSilicon-int8-Fast/scaled_mm]"
@@ -117,18 +117,18 @@ def _fast_route(input, other, scale_a, scale_b, scale_result, bias, out_dtype):
         raise RuntimeError("fp8 extension unavailable")
     K = int(input.shape[1])
     N = int(other.shape[1])
-    a_u8 = input.contiguous().view(torch.uint8)
-    # other is [K,N]; the kernel wants W=[N,K] contiguous fp8 bytes
-    w_u8 = other.t().contiguous().view(torch.uint8)
+    a_u8 = as_uint8_view(input).contiguous()
+    # other is [K,N]; view as uint8 before transpose so non-contiguous FP8 never bounces to CPU
+    w_u8 = as_uint8_view(other).t().contiguous()
     out = mod.fp8fp8_matmul2d_nt(a_u8, w_u8, K, N)   # [M,N] f32, unscaled
     if scale_a is not None:
-        out = out * scale_a.to(torch.float32)
+        out = out * scale_a.to(device=out.device, dtype=torch.float32)
     if scale_b is not None:
-        out = out * scale_b.to(torch.float32)
+        out = out * scale_b.to(device=out.device, dtype=torch.float32)
     if scale_result is not None:
-        out = out * scale_result.to(torch.float32)
+        out = out * scale_result.to(device=out.device, dtype=torch.float32)
     if bias is not None:
-        out = out + bias.to(torch.float32)
+        out = out + bias.to(device=out.device, dtype=torch.float32)
     if out_dtype is not None:
         out = out.to(out_dtype)
     return out
@@ -145,6 +145,7 @@ def _mps_scaled_mm(
     scale_result=None,
     use_fast_accum=False,
 ):
+    global _backend
     is_mps = input.device.type == "mps"
     is_fp8 = input.dtype in FP8_DTYPES or other.dtype in FP8_DTYPES
     if not (is_mps and is_fp8):
@@ -155,11 +156,12 @@ def _mps_scaled_mm(
         )
 
     # any failure here falls through to the decode path below, so a render never breaks
-    if _fast_eligible(input, other):
+    if _backend is not False and _fast_eligible(input, other):
         try:
             return _fast_route(input, other, scale_a, scale_b, scale_result, bias, out_dtype)
         except Exception as e:
-            print(f"{TAG} fp8-native path failed ({e!r}); delegating to decode path.")
+            _backend = False
+            print(f"{TAG} fp8-native path failed ({e!r}); delegating to decode path for this session.")
 
     compute_dtype = _compute_dtype(out_dtype)
 
@@ -169,22 +171,19 @@ def _mps_scaled_mm(
 
     out = a @ b
 
-    # the scales factor out of the dot product, so apply them to the result; in fp32
-    # to avoid intermediate rounding
-    if scale_a is not None or scale_b is not None or scale_result is not None:
+    # Keep fp32 across scales AND bias so we don't round fp32 -> bf16 -> fp32 in between.
+    if scale_a is not None or scale_b is not None or scale_result is not None or bias is not None:
         acc = out.to(torch.float32)
         if scale_a is not None:
-            acc = acc * scale_a.to(torch.float32)
+            acc = acc * scale_a.to(device=acc.device, dtype=torch.float32)
         if scale_b is not None:
-            acc = acc * scale_b.to(torch.float32)
+            acc = acc * scale_b.to(device=acc.device, dtype=torch.float32)
         if scale_result is not None:
-            acc = acc * scale_result.to(torch.float32)
-        out = acc.to(out.dtype)
-
-    if bias is not None:
-        # always in f32, so bf16 compute doesn't lose the bias term before the widen
-        out = out.to(torch.float32) + bias.to(torch.float32)
-    if out_dtype is not None:
+            acc = acc * scale_result.to(device=acc.device, dtype=torch.float32)
+        if bias is not None:
+            acc = acc + bias.to(device=acc.device, dtype=torch.float32)
+        out = acc.to(out_dtype if out_dtype is not None else out.dtype)
+    elif out_dtype is not None:
         out = out.to(out_dtype)
     return out
 

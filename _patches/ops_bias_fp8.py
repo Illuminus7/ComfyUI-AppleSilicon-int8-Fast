@@ -74,6 +74,8 @@ def _to_compute(param, target_dtype, device):
         # dequantize() routes through the eager path comfykitchen_fp8 made MPS-safe
         return param.dequantize().to(target_dtype)
     if param.dtype in FP8_DTYPES:
+        if target_dtype in (torch.float16, torch.bfloat16, torch.float32):
+            return decode_fp8(param, target_dtype)
         return decode_fp8(param).to(target_dtype)
     return param.to(dtype=target_dtype)
 
@@ -126,6 +128,8 @@ def install():
     _QuantizedTensor = _get_quantized_tensor_cls()
 
     _original = ops_mod.cast_bias_weight
+    from . import _upstream
+    _upstream.matches("comfy.ops:cast_bias_weight", _original, TAG)
 
     def _mps_safe_cast_bias_weight(
         s,
@@ -144,7 +148,7 @@ def install():
             weight = getattr(s, "weight", None)
             bias = getattr(s, "bias", None)
             if _needs_handling(weight) or _needs_handling(bias):
-                target = _resolve_target_dtype(dtype, input)
+                target = _resolve_target_dtype(dtype if dtype is not None else compute_dtype, input)
                 btarget = target
                 if bias_dtype is not None and bias_dtype not in FP8_DTYPES:
                     btarget = bias_dtype

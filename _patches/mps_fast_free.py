@@ -74,13 +74,18 @@ def install():
     except Exception:
         return
 
-    orig_set_flag = queue_cls.set_flag
+    orig_get_flags = queue_cls.get_flags
 
-    def set_flag(self, name, data):
+    def get_flags(self, reset=True):
         global _pending
-        if name == "free_memory" and data:
-            _pending = True
-        return orig_set_flag(self, name, data)
+        flags = orig_get_flags(self, reset=reset)
+        # Only arm when BOTH cache reset (free_memory) AND model unload will run in this
+        # worker tick: {free_memory: true, unload_models: false} never calls unload_all_models,
+        # so watching set_flag("free_memory", True) alone would leave _pending stale.
+        if reset and isinstance(flags, dict):
+            free_mem = bool(flags.get("free_memory", False))
+            _pending = free_mem and bool(flags.get("unload_models", free_mem))
+        return flags
 
     orig_unload_all = mm.unload_all_models
 
@@ -105,7 +110,7 @@ def install():
                 _dropped.clear()
         return orig_soft_empty_cache(*args, **kwargs)
 
-    queue_cls.set_flag = set_flag
+    queue_cls.get_flags = get_flags
     mm.unload_all_models = unload_all_models
     mm.soft_empty_cache = soft_empty_cache
     _installed = True

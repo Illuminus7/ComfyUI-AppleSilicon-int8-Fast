@@ -100,6 +100,11 @@ def _before_load(mm, requested, memory_required, model_base):
         if not encoders or (_mode != "on" and max(lm.model.model_size() for lm in encoders) < _MIN_ENCODER):
             return 0
         _offloading = True
+        try:
+            from . import mlx_textgen
+            mlx_textgen.release("diffusion sampling needs the memory")
+        except Exception:
+            pass
         freed = _unload(mm, targets)
         if freed:
             print(f"{TAG} unloaded the text encoder and helpers ({freed / 2**30:.1f} GiB) "
@@ -148,8 +153,9 @@ def install():
     orig = mm.load_models_gpu
 
     def load_models_gpu(models, memory_required=0, *args, **kwargs):
+        models = list(models)
         try:
-            _before_load(mm, list(models), memory_required or 0, model_base)
+            _before_load(mm, models, memory_required or 0, model_base)
         except Exception:
             pass
         return orig(models, memory_required, *args, **kwargs)

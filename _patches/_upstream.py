@@ -23,23 +23,30 @@ from . import _env
 TAG = "[AppleSilicon-int8-Fast/upstream]"
 
 # qualified name (module:qualname) -> fingerprints of the upstream versions the override matches.
-# Generated with tests/upstream_fingerprints.py: unchanged from ComfyUI v0.43.0 to v0.47.1, except
-# DiffusionNABlock.forward, which gained the scale_shift_table cast in v0.44.0.
+# Generated with tests/upstream_fingerprints.py using ast.unparse (stable across Python 3.10-3.15+):
+# spans ComfyUI v0.43.0 through v0.47.1.
 KNOWN = {
-    "comfy.ldm.krea2.model:RMSNorm.forward": {'9de5335870bc7ef3'},
-    "comfy.ldm.krea2.model:SwiGLU.forward": {'fa3fc46c09e7a9d1'},
-    "comfy.ldm.krea2.model:Attention.forward": {'05a94e0dc60db3a8'},
-    "comfy.ldm.krea2.model:SingleStreamBlock.forward": {'6254b77193efd456'},
-    "comfy.ldm.krea2.model:LastLayer.forward": {'9cfc62d01767b88e'},
-    "comfy.ldm.minimax.model:_mod_scale_shift": {'309268ec0b06fab1'},
-    "comfy.ldm.minimax.model:MLP.forward": {'cf1512bbf0916f85'},
-    "comfy.ops:_swiglu_eager": {'3983c6a15df3a7b6'},
-    "comfy.ldm.lightricks.model:CrossAttention.forward": {'fc82dcb312738efc'},
-    "comfy.ldm.lightricks.vae.na_diffusion_decoder:NeighborhoodAttention3D.forward": {'870e5420cdbe83ad'},
-    "comfy.ldm.lightricks.vae.na_diffusion_decoder:SwiGLU.forward": {'909b0b133674f945'},
-    "comfy.ldm.lightricks.vae.na_diffusion_decoder:DiffusionNABlock.forward": {'1173a8bb8d481195', '5b8dab04b398a675'},
-    "comfy.ldm.wan.vae:RMS_norm.forward": {'9ae84aadde95945f'},
-    "comfy.ops:mixed_precision_ops.<locals>.MixedPrecisionOps.Linear.forward": {'b1d499908f0e74a2'},
+    "comfy.ldm.krea2.model:RMSNorm.forward": {'af1174e2996630dc'},
+    "comfy.ldm.krea2.model:SwiGLU.forward": {'1ede4eb191925113'},
+    "comfy.ldm.krea2.model:Attention.forward": {'4037e7f9193b3948'},
+    "comfy.ldm.krea2.model:SingleStreamBlock.forward": {'0cb68cd9418e5a42'},
+    "comfy.ldm.krea2.model:LastLayer.forward": {'d81c3d92a429271a'},
+    "comfy.ldm.minimax.model:_mod_scale_shift": {'063a0643a921f841'},
+    "comfy.ldm.minimax.model:_mod_gate": {'6764ea5d6f2ac2aa'},
+    "comfy.ldm.minimax.model:DiTBlock.forward": {'ca90247f13b6f25e'},
+    "comfy.ldm.minimax.model:MLP.forward": {'a6c5843e11cc93f8'},
+    "comfy.ops:_swiglu_eager": {'2b605fc7d2923eba'},
+    "comfy.ops:linear_input_act": {'90629ba3f2377d69', 'ceece72af1b2151a'},
+    "comfy.ops:cast_bias_weight": {'3087124193c2f60a', '6a143417babde174', 'fd9c0e228996d393'},
+    "comfy.ops:mixed_precision_ops.<locals>.MixedPrecisionOps.Linear.forward": {'7983e1c0c6d27aca'},
+    "comfy.weight_adapter.bypass:BypassForwardHook._bypass_forward": {'197b0d1c951fa50c'},
+    "comfy.float:stochastic_rounding": {'b51c5bee718bdae2'},
+    "comfy.ldm.lightricks.model:CrossAttention.forward": {'c26b589aac094189'},
+    "comfy.ldm.lightricks.av_model:BasicAVTransformerBlock.forward": {'69b8bdf2e14ae6e8'},
+    "comfy.ldm.lightricks.vae.na_diffusion_decoder:NeighborhoodAttention3D.forward": {'decd8f4904412ba3'},
+    "comfy.ldm.lightricks.vae.na_diffusion_decoder:SwiGLU.forward": {'8fbe0b2f59b37689'},
+    "comfy.ldm.lightricks.vae.na_diffusion_decoder:DiffusionNABlock.forward": {'0dbcb3efaeb73767', 'a585b28873d94c39'},
+    "comfy.ldm.wan.vae:RMS_norm.forward": {'40ae6661d891ae67'},
 }
 
 _checked = {}
@@ -56,8 +63,9 @@ def _strip_docstrings(node):
 
 
 def fingerprint_node(node):
-    """Fingerprint of a FunctionDef: its syntax tree without docstrings or positions."""
-    return hashlib.sha256(ast.dump(_strip_docstrings(node)).encode()).hexdigest()[:16]
+    """Fingerprint of a FunctionDef: canonicalized source via ast.unparse (docstrings and
+    comments stripped, stable across Python versions unlike ast.dump)."""
+    return hashlib.sha256(ast.unparse(_strip_docstrings(node)).encode()).hexdigest()[:16]
 
 
 def fingerprint(fn):

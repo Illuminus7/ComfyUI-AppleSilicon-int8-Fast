@@ -212,11 +212,15 @@ def _launch(q, k, v, kernels, scale):
     return o
 
 
-def _eligible(q, k, v, is_causal):
-    return (q.device.type == "mps" and q.dtype in _SUFFIX and q.dim() == 6 and q.shape[-1] == 64
+def _eligible(q, k, v, is_causal, kernels=None):
+    return (q.device.type == "mps" and k.device == q.device and v.device == q.device
+            and q.dtype in _SUFFIX and q.dim() == 6 and q.shape[-1] == 64
             and k.shape == q.shape and v.shape == q.shape and k.dtype == q.dtype and v.dtype == q.dtype
             and q.stride() == k.stride() == v.stride() and q.stride(-1) == 1 and q.stride(-2) == 64
-            and q.numel() > 0 and not any(is_causal or ()))
+            and q.storage_offset() % 4 == 0 and k.storage_offset() % 4 == 0 and v.storage_offset() % 4 == 0
+            and all(st % 4 == 0 for st in q.stride()[:4])
+            and q.numel() > 0 and not any(is_causal or ())
+            and (kernels is None or (len(kernels) == 3 and all(0 < int(kk) <= 250 for kk in kernels))))
 
 
 def _na3d(q, k, v, kernel_size, is_causal=None, scale=None):
@@ -224,9 +228,9 @@ def _na3d(q, k, v, kernel_size, is_causal=None, scale=None):
         kernel_size = [kernel_size] * 3
     if isinstance(is_causal, bool):
         is_causal = [is_causal] * 3
-    if not (_eligible(q, k, v, is_causal) and _ready()):
+    kernels = [min(kk, d) for kk, d in zip(kernel_size, q.shape[1:4])] if q.dim() == 6 else None
+    if not (_eligible(q, k, v, is_causal, kernels) and _ready()):
         return _orig(q, k, v, kernel_size, is_causal, scale)
-    kernels = [min(kk, d) for kk, d in zip(kernel_size, q.shape[1:4])]
     return _launch(q, k, v, kernels, q.shape[-1] ** -0.5 if scale is None else scale)
 
 
@@ -271,7 +275,25 @@ def install():
         import comfy_kitchen
     except Exception:
         return
-    _orig = comfy_kitchen.na3d
+    if not hasattr(comfy_kitchen, "na3d"):
+        return
+    from ._common import rebind_everywhere
+    orig_pub = comfy_kitchen.na3d
+    orig_eager = None
+    try:
+        import comfy_kitchen.backends.eager as ck_eager
+        orig_eager = getattr(ck_eager, "na3d", None)
+    except Exception:
+        ck_eager = None
+    _orig = orig_eager or orig_pub
     comfy_kitchen.na3d = _na3d
+    rebind_everywhere(orig_pub, _na3d)
+    if ck_eager is not None and orig_eager is not None:
+        ck_eager.na3d = _na3d
+        try:
+            import comfy_kitchen.backends.eager.na as ck_na
+            ck_na.na3d = _na3d
+        except Exception:
+            pass
     _installed = True
     print(f"{TAG} comfy_kitchen.na3d on MPS -> fused matmul2d neighborhood attention (self-check on first use).")

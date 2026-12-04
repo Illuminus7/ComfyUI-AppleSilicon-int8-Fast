@@ -17,8 +17,9 @@ TAG = "[AppleSilicon-int8-Fast/int8_kernel]"
 
 _installed = False
 _lib = None
-_lib_small = None
-_lib_act = None
+_libs = {}
+_libs_small = {}
+_libs_act = {}
 _QuantizedTensor = None
 
 
@@ -158,43 +159,62 @@ inline void rowq(const device T* x, device char* q, device float* scale, uint D,
 }
 """
 
-_MSL = r"""
+_MSL_BODY = r"""
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
 """ + ROWQ_MSL + r"""
-// Rotate + per-row int8 quantize: 1 simdgroup/row for small K (< 1024), 4 or 8 simdgroups/row for
-// wide K (saturates unified memory bandwidth, ~1.25-3.2x faster than 1 SG/row). Compile-time ROT
-// avoids branch overhead and folds 0.0625f into the row scale.
+// Single-pass register-buffered rotate + per-row int8 quantize: 1 DRAM read and 1 Hadamard per
+// row (instead of 2x) for all K <= 16384. Compile-time ROT folds 0.0625f into the row scale.
+// K <= 768 (1-3 groups): 1 simdgroup/row; 1024..1792: 4 SG; 2048..8192: 8 SG; 8448..16384: 16 SG;
+// K > 16384 falls back to 2-pass streaming rotq_msg_2p.
 template <typename T, bool ROT>
 inline void rotq_1sg(const device T* x, device char* q, device float* scale, uint M, uint K, uint t, uint lane) {
   const uint row = t / 32;
   if (row >= M) return;
   x += ulong(row) * K;
   q += ulong(row) * K;
-  float v[8];
+  float buf[3][8];
   float amax = 0.0f;
-  for (uint g = 0; g < K; g += 256) {
-    load_group_unscaled<T, ROT>(x + g, lane, v);
+  const uint ng = K >> 8;
+  for (uint gi = 0; gi < ng; ++gi) {
+    load_group_unscaled<T, ROT>(x + (gi << 8), lane, buf[gi]);
     #pragma clang loop unroll(full)
-    for (short j = 0; j < 8; ++j) amax = max(amax, fabs(v[j]));
+    for (short j = 0; j < 8; ++j) amax = max(amax, fabs(buf[gi][j]));
   }
   amax = simd_max(amax);
   const float hscale = ROT ? 0.0625f : 1.0f;
   const float s = max(amax * hscale / 127.0f, 1e-30f), inv = hscale / s;
   if (lane == 0) scale[row] = s;
-  for (uint g = 0; g < K; g += 256) {
-    load_group_unscaled<T, ROT>(x + g, lane, v);
-    device char4* qv = (device char4*)(q + g + lane * 8);
-    qv[0] = char4(clamp(rint(float4(v[0], v[1], v[2], v[3]) * inv), -127.0f, 127.0f));
-    qv[1] = char4(clamp(rint(float4(v[4], v[5], v[6], v[7]) * inv), -127.0f, 127.0f));
+  for (uint gi = 0; gi < ng; ++gi) {
+    device char4* qv = (device char4*)(q + (gi << 8) + lane * 8);
+    qv[0] = char4(clamp(rint(float4(buf[gi][0], buf[gi][1], buf[gi][2], buf[gi][3]) * inv), -127.0f, 127.0f));
+    qv[1] = char4(clamp(rint(float4(buf[gi][4], buf[gi][5], buf[gi][6], buf[gi][7]) * inv), -127.0f, 127.0f));
   }
 }
 
+template <typename T, bool ROT, int NSG, int MAXG>
+inline void rotq_msg_1p(const device T* x, device char* q, device float* scale, uint K,
+                        uint row, uint sg, uint lane, threadgroup float* red) {
+  x += ulong(row) * K;
+  q += ulong(row) * K;
+  float buf[MAXG][8];
+  float amax = 0.0f;
+  const uint ng = K >> 8;
+  int cnt = 0;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    load_group_unscaled<T, ROT>(x + (gi << 8), lane, buf[cnt]);
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 8; ++j) amax = max(amax, fabs(buf[cnt][j]));
+    ++cnt;
+  }
+  rowq_buf_write<ROT, NSG, MAXG>(buf, q, scale + row, K, amax, sg, lane, red);
+}
+
 template <typename T, bool ROT, int NSG>
-inline void rotq_msg(const device T* x, device char* q, device float* scale, uint K,
-                     uint row, uint sg, uint lane, threadgroup float* red) {
+inline void rotq_msg_2p(const device T* x, device char* q, device float* scale, uint K,
+                        uint row, uint sg, uint lane, threadgroup float* red) {
   x += ulong(row) * K;
   q += ulong(row) * K;
   float v[8];
@@ -230,18 +250,27 @@ kernel void rotq4_##S##_##RS(const device T* x [[buffer(0)]], device char* q [[b
                              constant uint& K [[buffer(3)]], uint row [[threadgroup_position_in_grid]], \
                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
   threadgroup float red[4]; \
-  rotq_msg<T, ROT, 4>(x, q, scale, K, row, sg, lane, red); \
+  rotq_msg_1p<T, ROT, 4, 2>(x, q, scale, K, row, sg, lane, red); \
 } \
 kernel void rotq8_##S##_##RS(const device T* x [[buffer(0)]], device char* q [[buffer(1)]], device float* scale [[buffer(2)]], \
                              constant uint& K [[buffer(3)]], uint row [[threadgroup_position_in_grid]], \
                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
   threadgroup float red[8]; \
-  rotq_msg<T, ROT, 8>(x, q, scale, K, row, sg, lane, red); \
+  rotq_msg_1p<T, ROT, 8, 4>(x, q, scale, K, row, sg, lane, red); \
+} \
+kernel void rotq16_##S##_##RS(const device T* x [[buffer(0)]], device char* q [[buffer(1)]], device float* scale [[buffer(2)]], \
+                              constant uint& K [[buffer(3)]], uint row [[threadgroup_position_in_grid]], \
+                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
+  threadgroup float red[16]; \
+  rotq_msg_1p<T, ROT, 16, 4>(x, q, scale, K, row, sg, lane, red); \
+} \
+kernel void rotq8p2_##S##_##RS(const device T* x [[buffer(0)]], device char* q [[buffer(1)]], device float* scale [[buffer(2)]], \
+                               constant uint& K [[buffer(3)]], uint row [[threadgroup_position_in_grid]], \
+                               uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
+  threadgroup float red[8]; \
+  rotq_msg_2p<T, ROT, 8>(x, q, scale, K, row, sg, lane, red); \
 }
 #define ROTQ_T(S, T) ROTQ_ONE(S, T, r, true) ROTQ_ONE(S, T, n, false)
-ROTQ_T(bf16, bfloat)
-ROTQ_T(f16, half)
-ROTQ_T(f32, float)
 
 // D[M,N] = (A[M,K] @ B[N,K]^T) * a_scale[m] * w_scale[n or 0] (+ bias[n]), int8 operands, int32 acc.
 // Tiles run in bands of GM row tiles walking N so threadgroups in flight share B (weight) tiles in
@@ -364,14 +393,11 @@ kernel void i8mme_##NAME(device int8_t* A [[buffer(0)]], device int8_t* B [[buff
 #define I8MM(S, T) \
 I8MM_ONE(S##_n, T, true, false) I8MM_ONE(S##_nb, T, true, true) \
 I8MM_ONE(S##_t, T, false, false) I8MM_ONE(S##_tb, T, false, true)
-I8MM(bf16, bfloat)
-I8MM(f16, half)
-I8MM(f32, float)
 """
 
-# Small-M INT8 GEMV (M=1) and narrow-tile matmul2d (M <= 192): compiled lazily on first small-M call.
+# Small-M INT8 GEMV (M=1) and narrow-tile matmul2d (M <= 192): compiled lazily per dtype.
 # Saturates GPU cores and memory bandwidth when M is too small for 64x128 tiles (1.3-2.6x faster).
-_MSL_SMALL = r"""
+_MSL_SMALL_BODY = r"""
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
@@ -496,15 +522,12 @@ kernel void i8_t32x64_##NAME(device int8_t* A [[buffer(0)]], device int8_t* B [[
 #define I8SMALL(S, T) \
 I8SMALL_ONE(S##_n, T, true, false) I8SMALL_ONE(S##_nb, T, true, true) \
 I8SMALL_ONE(S##_t, T, false, false) I8SMALL_ONE(S##_tb, T, false, true)
-I8SMALL(bf16, bfloat)
-I8SMALL(f16, half)
-I8SMALL(f32, float)
 """
 
 # Single-pass register-buffered activation + rotate + int8 quantize for ops.linear_input_act
-# (gelu_tanh and swiglu): 1.5-2.0x faster than activation + rotq and skips allocating the intermediate
-# bf16/f16 tensor when the linear has no bypass hook. Compiled lazily on first eligible call.
-_MSL_ACT = r"""
+# (gelu_tanh, swiglu, situ, rms_norm), plus 2-pass fallbacks for K_out > 16384.
+# Compiled lazily per dtype on first eligible call.
+_MSL_ACT_BODY = r"""
 #include <metal_stdlib>
 using namespace metal;
 """ + ROWQ_MSL + r"""
@@ -513,6 +536,12 @@ inline float4 gelu_tanh4(float4 x) {
   // = x / (1 + exp2(-2 * log2(e) * sqrt(2/pi) * (x + 0.044715 * x^3)))
   const float4 u2 = (x + 0.044715f * x * x * x) * (-2.30220660949f);
   return x / (1.0f + fast::exp2(u2));
+}
+
+inline float4 situ4(float4 h, float4 g) {
+  // comfy.ops._situ_eager: (4 * tanh(g / 4) * sigmoid(g)) * (25 * tanh(h / 25))
+  const float4 sg = 1.0f / (1.0f + exp(-g));
+  return (4.0f * tanh(g * 0.25f) * sg) * (25.0f * tanh(h / 25.0f));
 }
 
 template <typename T, bool ROT, bool WRITE_OUT, int NSG, int MAXG>
@@ -578,6 +607,168 @@ inline void swiglu_rotq_impl(const device T* x, device T* out, device char* q, d
   rowq_buf_write<ROT, NSG, MAXG>(buf, q, scale + row, F, amax, sg, lane, red);
 }
 
+// Note chunk order vs swiglu: situ splits into (hidden, gate) — first half is hidden, second is gate.
+template <typename T, bool ROT, bool WRITE_OUT, int NSG, int MAXG>
+inline void situ_rotq_impl(const device T* x, device T* out, device char* q, device float* scale,
+                           uint F, uint row, uint sg, uint lane, threadgroup float* red) {
+  const device T* xh = x + ulong(row) * 2 * F;
+  const device T* xg = xh + F;
+  q += ulong(row) * F;
+  if (WRITE_OUT) out += ulong(row) * F;
+  float buf[MAXG][8];
+  float amax = 0.0f;
+  const uint ng = F >> 8;
+  int cnt = 0;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    const uint off = (gi << 8) + lane * 8;
+    const device vec<T, 4>* hv = (const device vec<T, 4>*)(xh + off);
+    const device vec<T, 4>* gv = (const device vec<T, 4>*)(xg + off);
+    const vec<T, 4> a_t = vec<T, 4>(situ4(float4(hv[0]), float4(gv[0])));
+    const vec<T, 4> b_t = vec<T, 4>(situ4(float4(hv[1]), float4(gv[1])));
+    if (WRITE_OUT) {
+      device vec<T, 4>* ov = (device vec<T, 4>*)(out + off);
+      ov[0] = a_t; ov[1] = b_t;
+    }
+    const float4 a = float4(a_t), b = float4(b_t);
+    buf[cnt][0]=a.x; buf[cnt][1]=a.y; buf[cnt][2]=a.z; buf[cnt][3]=a.w;
+    buf[cnt][4]=b.x; buf[cnt][5]=b.y; buf[cnt][6]=b.z; buf[cnt][7]=b.w;
+    if (ROT) hadamard256_unscaled(buf[cnt]);
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 8; ++j) amax = max(amax, fabs(buf[cnt][j]));
+    ++cnt;
+  }
+  rowq_buf_write<ROT, NSG, MAXG>(buf, q, scale + row, F, amax, sg, lane, red);
+}
+
+// 2-pass streaming fallback for K_out > 16384 (ACT_KIND: 0=gelu_tanh, 1=swiglu, 2=situ).
+template <typename T, int ACT_KIND, bool ROT, bool WRITE_OUT, int NSG>
+inline void act_rotq_2p_impl(const device T* x, device T* out, device char* q, device float* scale,
+                             uint F, uint row, uint sg, uint lane, threadgroup float* red) {
+  const device T* x0 = x + ulong(row) * ((ACT_KIND == 0) ? F : 2 * F);
+  const device T* x1 = x0 + F;
+  q += ulong(row) * F;
+  if (WRITE_OUT) out += ulong(row) * F;
+  const uint ng = F >> 8;
+  float v[8];
+  float amax = 0.0f;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    const uint off = (gi << 8) + lane * 8;
+    vec<T, 4> a_t, b_t;
+    if (ACT_KIND == 0) {
+      const device vec<T, 4>* xv = (const device vec<T, 4>*)(x0 + off);
+      a_t = vec<T, 4>(gelu_tanh4(float4(xv[0])));
+      b_t = vec<T, 4>(gelu_tanh4(float4(xv[1])));
+    } else if (ACT_KIND == 1) {
+      const device vec<T, 4>* gv = (const device vec<T, 4>*)(x0 + off);
+      const device vec<T, 4>* uv = (const device vec<T, 4>*)(x1 + off);
+      const float4 g0 = float4(gv[0]), g1 = float4(gv[1]);
+      a_t = vec<T, 4>(g0 / (1.0f + exp(-g0)) * float4(uv[0]));
+      b_t = vec<T, 4>(g1 / (1.0f + exp(-g1)) * float4(uv[1]));
+    } else {
+      const device vec<T, 4>* hv = (const device vec<T, 4>*)(x0 + off);
+      const device vec<T, 4>* gv = (const device vec<T, 4>*)(x1 + off);
+      a_t = vec<T, 4>(situ4(float4(hv[0]), float4(gv[0])));
+      b_t = vec<T, 4>(situ4(float4(hv[1]), float4(gv[1])));
+    }
+    if (WRITE_OUT) {
+      device vec<T, 4>* ov = (device vec<T, 4>*)(out + off);
+      ov[0] = a_t; ov[1] = b_t;
+    }
+    const float4 a = float4(a_t), b = float4(b_t);
+    v[0]=a.x; v[1]=a.y; v[2]=a.z; v[3]=a.w; v[4]=b.x; v[5]=b.y; v[6]=b.z; v[7]=b.w;
+    if (ROT) hadamard256_unscaled(v);
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 8; ++j) amax = max(amax, fabs(v[j]));
+  }
+  amax = simd_max(amax);
+  if (lane == 0) red[sg] = amax;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  amax = simd_max((lane < NSG) ? red[lane] : 0.0f);
+  const float hscale = ROT ? 0.0625f : 1.0f;
+  const float s = max(amax * hscale / 127.0f, 1e-30f), inv = hscale / s;
+  if (sg == 0 && lane == 0) scale[row] = s;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    const uint off = (gi << 8) + lane * 8;
+    vec<T, 4> a_t, b_t;
+    if (ACT_KIND == 0) {
+      const device vec<T, 4>* xv = (const device vec<T, 4>*)(x0 + off);
+      a_t = vec<T, 4>(gelu_tanh4(float4(xv[0])));
+      b_t = vec<T, 4>(gelu_tanh4(float4(xv[1])));
+    } else if (ACT_KIND == 1) {
+      const device vec<T, 4>* gv = (const device vec<T, 4>*)(x0 + off);
+      const device vec<T, 4>* uv = (const device vec<T, 4>*)(x1 + off);
+      const float4 g0 = float4(gv[0]), g1 = float4(gv[1]);
+      a_t = vec<T, 4>(g0 / (1.0f + exp(-g0)) * float4(uv[0]));
+      b_t = vec<T, 4>(g1 / (1.0f + exp(-g1)) * float4(uv[1]));
+    } else {
+      const device vec<T, 4>* hv = (const device vec<T, 4>*)(x0 + off);
+      const device vec<T, 4>* gv = (const device vec<T, 4>*)(x1 + off);
+      a_t = vec<T, 4>(situ4(float4(hv[0]), float4(gv[0])));
+      b_t = vec<T, 4>(situ4(float4(hv[1]), float4(gv[1])));
+    }
+    const float4 a = float4(a_t), b = float4(b_t);
+    v[0]=a.x; v[1]=a.y; v[2]=a.z; v[3]=a.w; v[4]=b.x; v[5]=b.y; v[6]=b.z; v[7]=b.w;
+    if (ROT) hadamard256_unscaled(v);
+    device char4* qv = (device char4*)(q + off);
+    qv[0] = char4(clamp(rint(float4(v[0], v[1], v[2], v[3]) * inv), -127.0f, 127.0f));
+    qv[1] = char4(clamp(rint(float4(v[4], v[5], v[6], v[7]) * inv), -127.0f, 127.0f));
+  }
+}
+
+// Single-pass register-buffered RMSNorm + optional rotate + int8 quantize (1 DRAM read of x).
+template <typename T, bool ROT, bool WRITE_OUT, int NSG, int MAXG>
+inline void rmsnorm_rotq_impl(const device T* x, const device T* w, device T* out, device char* q,
+                              device float* scale, uint K, uint has_w, float eps, uint row,
+                              uint sg, uint lane, threadgroup float* red_ss, threadgroup float* red_am) {
+  x += ulong(row) * K;
+  q += ulong(row) * K;
+  if (WRITE_OUT) out += ulong(row) * K;
+  float buf[MAXG][8];
+  float ss = 0.0f;
+  const uint ng = K >> 8;
+  int cnt = 0;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    const uint off = (gi << 8) + lane * 8;
+    const device vec<T, 4>* xv = (const device vec<T, 4>*)(x + off);
+    const float4 a = float4(xv[0]), b = float4(xv[1]);
+    buf[cnt][0]=a.x; buf[cnt][1]=a.y; buf[cnt][2]=a.z; buf[cnt][3]=a.w;
+    buf[cnt][4]=b.x; buf[cnt][5]=b.y; buf[cnt][6]=b.z; buf[cnt][7]=b.w;
+    ss += dot(a, a) + dot(b, b);
+    ++cnt;
+  }
+  ss = simd_sum(ss);
+  if (lane == 0) red_ss[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  ss = simd_sum((lane < NSG) ? red_ss[lane] : 0.0f);
+  const float inv_rms = rsqrt(ss / float(K) + eps);
+
+  float amax = 0.0f;
+  cnt = 0;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    const uint off = (gi << 8) + lane * 8;
+    float4 a = float4(buf[cnt][0], buf[cnt][1], buf[cnt][2], buf[cnt][3]) * inv_rms;
+    float4 b = float4(buf[cnt][4], buf[cnt][5], buf[cnt][6], buf[cnt][7]) * inv_rms;
+    if (has_w) {
+      const device vec<T, 4>* wv = (const device vec<T, 4>*)(w + off);
+      a *= float4(wv[0]);
+      b *= float4(wv[1]);
+    }
+    const vec<T, 4> a_t = vec<T, 4>(a), b_t = vec<T, 4>(b);
+    if (WRITE_OUT) {
+      device vec<T, 4>* ov = (device vec<T, 4>*)(out + off);
+      ov[0] = a_t; ov[1] = b_t;
+    }
+    const float4 af = float4(a_t), bf = float4(b_t);
+    buf[cnt][0]=af.x; buf[cnt][1]=af.y; buf[cnt][2]=af.z; buf[cnt][3]=af.w;
+    buf[cnt][4]=bf.x; buf[cnt][5]=bf.y; buf[cnt][6]=bf.z; buf[cnt][7]=bf.w;
+    if (ROT) hadamard256_unscaled(buf[cnt]);
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 8; ++j) amax = max(amax, fabs(buf[cnt][j]));
+    ++cnt;
+  }
+  rowq_buf_write<ROT, NSG, MAXG>(buf, q, scale + row, K, amax, sg, lane, red_am);
+}
+
 #define ACT_ONE(ACT, IMPL, S, T, RS, ROT, OS, WOUT, NSG, MAXG) \
 kernel void ACT##_##NSG##_##S##_##RS##_##OS(const device T* x [[buffer(0)]], device T* out [[buffer(1)]], \
                                             device char* q [[buffer(2)]], device float* scale [[buffer(3)]], \
@@ -586,36 +777,80 @@ kernel void ACT##_##NSG##_##S##_##RS##_##OS(const device T* x [[buffer(0)]], dev
   threadgroup float red[NSG]; \
   IMPL<T, ROT, WOUT, NSG, MAXG>(x, out, q, scale, K, row, sg, lane, red); \
 }
-#define ACT_WOUT(ACT, IMPL, S, T, RS, ROT) \
+#define ACT_2P(ACT, KIND, S, T, RS, ROT, OS, WOUT) \
+kernel void ACT##_2p_##S##_##RS##_##OS(const device T* x [[buffer(0)]], device T* out [[buffer(1)]], \
+                                       device char* q [[buffer(2)]], device float* scale [[buffer(3)]], \
+                                       constant uint& K [[buffer(4)]], uint row [[threadgroup_position_in_grid]], \
+                                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
+  threadgroup float red[8]; \
+  act_rotq_2p_impl<T, KIND, ROT, WOUT, 8>(x, out, q, scale, K, row, sg, lane, red); \
+}
+#define ACT_WOUT(ACT, IMPL, KIND, S, T, RS, ROT) \
 ACT_ONE(ACT, IMPL, S, T, RS, ROT, n, false, 8, 4) \
 ACT_ONE(ACT, IMPL, S, T, RS, ROT, o, true,  8, 4) \
 ACT_ONE(ACT, IMPL, S, T, RS, ROT, n, false, 16, 4) \
-ACT_ONE(ACT, IMPL, S, T, RS, ROT, o, true,  16, 4)
+ACT_ONE(ACT, IMPL, S, T, RS, ROT, o, true,  16, 4) \
+ACT_2P(ACT, KIND, S, T, RS, ROT, n, false) \
+ACT_2P(ACT, KIND, S, T, RS, ROT, o, true)
+
+#define RMS_ONE(S, T, RS, ROT, OS, WOUT, NSG, MAXG) \
+kernel void rmsnorm_rotq_##NSG##_##S##_##RS##_##OS(const device T* x [[buffer(0)]], const device T* w [[buffer(1)]], \
+                                                   device T* out [[buffer(2)]], device char* q [[buffer(3)]], \
+                                                   device float* scale [[buffer(4)]], constant uint& K [[buffer(5)]], \
+                                                   constant uint& has_w [[buffer(6)]], constant float& eps [[buffer(7)]], \
+                                                   uint row [[threadgroup_position_in_grid]], \
+                                                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
+  threadgroup float red_ss[NSG]; \
+  threadgroup float red_am[NSG]; \
+  rmsnorm_rotq_impl<T, ROT, WOUT, NSG, MAXG>(x, w, out, q, scale, K, has_w, eps, row, sg, lane, red_ss, red_am); \
+}
+#define RMS_WOUT(S, T, RS, ROT) \
+RMS_ONE(S, T, RS, ROT, n, false, 8, 4) \
+RMS_ONE(S, T, RS, ROT, o, true,  8, 4) \
+RMS_ONE(S, T, RS, ROT, n, false, 16, 4) \
+RMS_ONE(S, T, RS, ROT, o, true,  16, 4)
+
 #define ACT_T(S, T) \
-ACT_WOUT(gelu_rotq, gelu_tanh_rotq_impl, S, T, r, true) \
-ACT_WOUT(gelu_rotq, gelu_tanh_rotq_impl, S, T, n, false) \
-ACT_WOUT(swiglu_rotq, swiglu_rotq_impl, S, T, r, true) \
-ACT_WOUT(swiglu_rotq, swiglu_rotq_impl, S, T, n, false)
-ACT_T(bf16, bfloat)
-ACT_T(f16, half)
+ACT_WOUT(gelu_rotq, gelu_tanh_rotq_impl, 0, S, T, r, true) \
+ACT_WOUT(gelu_rotq, gelu_tanh_rotq_impl, 0, S, T, n, false) \
+ACT_WOUT(swiglu_rotq, swiglu_rotq_impl, 1, S, T, r, true) \
+ACT_WOUT(swiglu_rotq, swiglu_rotq_impl, 1, S, T, n, false) \
+ACT_WOUT(situ_rotq, situ_rotq_impl, 2, S, T, r, true) \
+ACT_WOUT(situ_rotq, situ_rotq_impl, 2, S, T, n, false) \
+RMS_WOUT(S, T, r, true) \
+RMS_WOUT(S, T, n, false)
 """
 
 _SUFFIX = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
+_MSL_TYPES = {torch.bfloat16: ("bf16", "bfloat"), torch.float16: ("f16", "half"), torch.float32: ("f32", "float")}
 _ACT_SUFFIX = {torch.bfloat16: "bf16", torch.float16: "f16"}
 
 
-def _get_small_lib():
-    global _lib_small
-    if _lib_small is None:
-        _lib_small = torch.mps.compile_shader(_MSL_SMALL)
-    return _lib_small
+def _get_lib(dtype):
+    lib = _libs.get(dtype)
+    if lib is None:
+        s, t = _MSL_TYPES[dtype]
+        lib = torch.mps.compile_shader(f"{_MSL_BODY}\nROTQ_T({s}, {t})\nI8MM({s}, {t})\n")
+        _libs[dtype] = lib
+    return lib
 
 
-def _get_act_lib():
-    global _lib_act
-    if _lib_act is None:
-        _lib_act = torch.mps.compile_shader(_MSL_ACT)
-    return _lib_act
+def _get_small_lib(dtype):
+    lib = _libs_small.get(dtype)
+    if lib is None:
+        s, t = _MSL_TYPES[dtype]
+        lib = torch.mps.compile_shader(f"{_MSL_SMALL_BODY}\nI8SMALL({s}, {t})\n")
+        _libs_small[dtype] = lib
+    return lib
+
+
+def _get_act_lib(dtype):
+    lib = _libs_act.get(dtype)
+    if lib is None:
+        s, t = _MSL_TYPES[dtype]
+        lib = torch.mps.compile_shader(f"{_MSL_ACT_BODY}\nACT_T({s}, {t})\n")
+        _libs_act[dtype] = lib
+    return lib
 
 
 def _quantize_activation(x2d, rotate):
@@ -623,13 +858,18 @@ def _quantize_activation(x2d, rotate):
     M, K = x2d.shape
     q = torch.empty(M, K, device=x2d.device, dtype=torch.int8)
     scale = torch.empty(M, device=x2d.device, dtype=torch.float32)
+    lib = _get_lib(x2d.dtype)
     suf = f"{_SUFFIX[x2d.dtype]}_{'r' if rotate else 'n'}"
-    if K >= 2048:
-        getattr(_lib, "rotq8_" + suf)(x2d, q, scale, K, threads=(M * 256, 1, 1), group_size=(256, 1, 1))
+    if K > 16384:
+        getattr(lib, "rotq8p2_" + suf)(x2d, q, scale, K, threads=(M * 256, 1, 1), group_size=(256, 1, 1))
+    elif K > 8192:
+        getattr(lib, "rotq16_" + suf)(x2d, q, scale, K, threads=(M * 512, 1, 1), group_size=(512, 1, 1))
+    elif K >= 2048:
+        getattr(lib, "rotq8_" + suf)(x2d, q, scale, K, threads=(M * 256, 1, 1), group_size=(256, 1, 1))
     elif K >= 1024:
-        getattr(_lib, "rotq4_" + suf)(x2d, q, scale, K, threads=(M * 128, 1, 1), group_size=(128, 1, 1))
+        getattr(lib, "rotq4_" + suf)(x2d, q, scale, K, threads=(M * 128, 1, 1), group_size=(128, 1, 1))
     else:
-        getattr(_lib, "rotq1_" + suf)(x2d, q, scale, M, K, threads=(M * 32, 1, 1), group_size=(256, 1, 1))
+        getattr(lib, "rotq1_" + suf)(x2d, q, scale, M, K, threads=(M * 32, 1, 1), group_size=(256, 1, 1))
     return q, scale
 
 
@@ -640,7 +880,7 @@ def _int8_matmul(a8, a_scale, w8, w_scale, bias, out_dtype):
     name = f"{_SUFFIX[out_dtype]}_{'n' if w_scale.numel() > 1 else 't'}{'' if bias is None else 'b'}"
     args = (a8, w8, out, a_scale, w_scale, out if bias is None else bias, M, N, K)
     if M <= 192:
-        slib = _get_small_lib()
+        slib = _get_small_lib(out_dtype)
         if M == 1 and K % 16 == 0:
             nsg = (N + 3) // 4
             getattr(slib, "i8_gemv_" + name)(*args, threads=(nsg * 32, 1, 1), group_size=(128, 1, 1))
@@ -656,12 +896,13 @@ def _int8_matmul(a8, a_scale, w8, w_scale, bias, out_dtype):
         tm, tn = (M + 31) // 32, (N + 127) // 128
         getattr(slib, "i8_t32x64_" + name)(*args, threads=(tm * tn * 64, 1, 1), group_size=(64, 1, 1))
         return out
+    lib = _get_lib(out_dtype)
     full_m, full_n = M // 64, N // 128
     if full_m and full_n:
-        getattr(_lib, "i8mm_" + name)(*args, threads=(full_m * full_n * 128, 1, 1), group_size=(128, 1, 1))
+        getattr(lib, "i8mm_" + name)(*args, threads=(full_m * full_n * 128, 1, 1), group_size=(128, 1, 1))
     edge = (-(-N // 128) if M % 64 else 0) + (full_m if N % 128 else 0)
     if edge:
-        getattr(_lib, "i8mme_" + name)(*args, threads=(edge * 128, 1, 1), group_size=(128, 1, 1))
+        getattr(lib, "i8mme_" + name)(*args, threads=(edge * 128, 1, 1), group_size=(128, 1, 1))
     return out
 
 
@@ -727,49 +968,84 @@ def direct_int8_target(x, linear):
 
 
 def _int8_linear_from_q(q, scale, weight, weight_scale, bias, out_shape, out_dtype):
-    if bias is not None and bias.dtype != out_dtype:
-        bias = bias.to(out_dtype)
+    if bias is not None:
+        if bias.dtype != out_dtype:
+            bias = bias.to(out_dtype)
+        if not bias.is_contiguous():
+            bias = bias.contiguous()
     ws = weight_scale.reshape(-1)
     if ws.dtype != torch.float32:
         ws = ws.float()
+    if not ws.is_contiguous():
+        ws = ws.contiguous()
     out = _int8_matmul(q, scale, weight, ws, bias, out_dtype)
     return out.reshape(*out_shape, weight.shape[0])
 
 
-def _fused_act_rotq(x, act, convrot, write_out):
-    """Single-pass activation (gelu_tanh | swiglu) + rotate + int8 quantize for K_out <= 16384."""
+_ACT_PREFIX = {"gelu_tanh": "gelu_rotq", "swiglu": "swiglu_rotq", "situ": "situ_rotq"}
+
+
+def _fused_act_rotq(x, act, convrot, write_out, act_weight=None, act_eps=0.0):
+    """Single-pass activation (gelu_tanh | swiglu | situ | rms_norm) + rotate + int8 quantize,
+    with 2-pass streaming fallback for gelu_tanh / swiglu / situ when K_out > 16384."""
     K_in = x.shape[-1]
-    K_out = K_in // 2 if act == "swiglu" else K_in
+    K_out = K_in // 2 if act in ("swiglu", "situ") else K_in
     x2d = x if (x.ndim == 2 and x.is_contiguous()) else x.reshape(-1, K_in).contiguous()
     M = x2d.shape[0]
-    nsg = 8 if K_out <= 8192 else 16
-    prefix = "swiglu_rotq" if act == "swiglu" else "gelu_rotq"
-    kname = f"{prefix}_{nsg}_{_ACT_SUFFIX[x.dtype]}_{'r' if convrot else 'n'}_{'o' if write_out else 'n'}"
     q = torch.empty(M, K_out, device=x.device, dtype=torch.int8)
     scale = torch.empty(M, device=x.device, dtype=torch.float32)
     out = torch.empty(*x.shape[:-1], K_out, device=x.device, dtype=x.dtype) if write_out else x2d
-    getattr(_get_act_lib(), kname)(x2d, out, q, scale, K_out, threads=(M * nsg * 32, 1, 1), group_size=(nsg * 32, 1, 1))
+    lib = _get_act_lib(x.dtype)
+    tail = f"{_ACT_SUFFIX[x.dtype]}_{'r' if convrot else 'n'}_{'o' if write_out else 'n'}"
+    if act == "rms_norm":
+        nsg = 8 if K_out <= 8192 else 16
+        has_w = 1 if act_weight is not None else 0
+        w_buf = act_weight.to(device=x.device, dtype=x.dtype).contiguous() if has_w else x2d
+        eps = float(torch.finfo(x.dtype).eps if act_eps is None else act_eps)
+        kname = f"rmsnorm_rotq_{nsg}_{tail}"
+        getattr(lib, kname)(x2d, w_buf, out, q, scale, K_out, has_w, eps,
+                            threads=(M * nsg * 32, 1, 1), group_size=(nsg * 32, 1, 1))
+    else:
+        prefix = _ACT_PREFIX[act]
+        if K_out > 16384:
+            nsg = 8
+            kname = f"{prefix}_2p_{tail}"
+        else:
+            nsg = 8 if K_out <= 8192 else 16
+            kname = f"{prefix}_{nsg}_{tail}"
+        getattr(lib, kname)(x2d, out, q, scale, K_out,
+                            threads=(M * nsg * 32, 1, 1), group_size=(nsg * 32, 1, 1))
     return (out if write_out else None), q, scale
 
 
 def _verify_act():
-    """The fused gelu_tanh / swiglu + rotate + quantize kernels against the activation computed
-    in fp32 (rounded once to bf16) followed by the separate rotq pass: both thread counts (K <= 8192
-    and above), both rotation settings, and the write-out variant agreeing with the other one.
-    The int8 values may differ by one level where the bf16 activation rounds differently."""
+    """Verify fused gelu_tanh / swiglu / situ / rms_norm + rotate + quantize kernels against
+    the fp32 activation (rounded once to bf16) followed by rotq across 8-SG, 16-SG, and 2-pass
+    widths, both rotation settings, and write_out=True/False agreement."""
     if not _int8_ready():
         return False
     import torch.nn.functional as F
     g = torch.Generator().manual_seed(2)
     for K in (512, 8448):
         x = (torch.randn(5, 2 * K, generator=g) * 2).to(torch.bfloat16)
-        refs = {"gelu_tanh": (x[:, :K], F.gelu(x[:, :K].float(), approximate="tanh")),
-                "swiglu": (x, F.silu(x[:, :K].float()) * x[:, K:].float())}
-        for act, (inp, want) in refs.items():
+        w_rn = (torch.randn(K, generator=g) * 0.5 + 1.0).to(torch.bfloat16)
+        xh, xg = x[:, :K].float(), x[:, K:].float()
+        situ_want = (4.0 * torch.tanh(xg / 4.0) * torch.sigmoid(xg)) * (25.0 * torch.tanh(xh / 25.0))
+        rn_want_w = F.rms_norm(x[:, :K].float(), (K,), weight=w_rn.float(), eps=1e-6)
+        rn_want_nw = F.rms_norm(x[:, :K].float(), (K,), eps=1e-6)
+        cases = [
+            ("gelu_tanh", x[:, :K], F.gelu(xh, approximate="tanh"), None, 0.0),
+            ("swiglu", x, F.silu(xh) * xg, None, 0.0),
+            ("situ", x, situ_want, None, 0.0),
+            ("rms_norm", x[:, :K], rn_want_w, w_rn.to("mps"), 1e-6),
+            ("rms_norm", x[:, :K], rn_want_nw, None, 1e-6),
+        ]
+        for act, inp, want, aw, aeps in cases:
             want = want.to(torch.bfloat16).to("mps")
+            inp_mps = inp.contiguous().to("mps")
             for rot in (True, False):
-                out, q, s = _fused_act_rotq(inp.contiguous().to("mps"), act, rot, True)
-                _, q2, s2 = _fused_act_rotq(inp.contiguous().to("mps"), act, rot, False)
+                out, q, s = _fused_act_rotq(inp_mps, act, rot, True, act_weight=aw, act_eps=aeps)
+                _, q2, s2 = _fused_act_rotq(inp_mps, act, rot, False, act_weight=aw, act_eps=aeps)
                 qr, sr = _quantize_activation(want, rot)
                 dq = (q.int() - qr.int()).abs()
                 bad = (not (torch.equal(q, q2) and torch.equal(s, s2)) or dq.max().item() > 1
@@ -780,6 +1056,20 @@ def _verify_act():
                     print(f"{TAG} fused {act} quantize self-check mismatch (K={K}, rotate={rot}); "
                           f"using the unfused path.")
                     return False
+    # Verify 2-pass streaming fallback above 16384 (e.g. wide SwiGLU MLPs like F=18432).
+    K2 = 16640
+    x2 = (torch.randn(2, 2 * K2, generator=g) * 2).to(torch.bfloat16)
+    want2 = (F.silu(x2[:, :K2].float()) * x2[:, K2:].float()).to(torch.bfloat16).to("mps")
+    out, q, s = _fused_act_rotq(x2.contiguous().to("mps"), "swiglu", True, True)
+    _, q2, s2 = _fused_act_rotq(x2.contiguous().to("mps"), "swiglu", True, False)
+    qr, sr = _quantize_activation(want2, True)
+    dq = (q.int() - qr.int()).abs()
+    if (not (torch.equal(q, q2) and torch.equal(s, s2)) or dq.max().item() > 1
+            or (dq > 0).float().mean().item() > 0.1
+            or ((s - sr).abs() / sr).max().item() > 0.02
+            or ((out.float() - want2.float()).norm() / want2.float().norm()).item() > 0.01):
+        print(f"{TAG} fused swiglu 2-pass self-check mismatch (K={K2}); using the unfused path.")
+        return False
     return True
 
 
@@ -816,26 +1106,27 @@ def _int8_linear_kernel(x, weight, weight_scale, bias, convrot):
 
 
 def _verify():
-    """The contract _caps.kernel_ready expects: build the library, then check numerics
+    """The contract _caps.kernel_ready expects: build the bf16 library, then check numerics
     (rotation and GEMM, full/edge/small-M/GEMV paths included) against a float reference."""
     global _lib
     try:
-        _lib = torch.mps.compile_shader(_MSL)
+        _lib = _get_lib(torch.bfloat16)
     except Exception as e:
         print(f"{TAG} int8 shader did not compile; using comfy's int8 path: {e!r}")
         return False
     from comfy_kitchen.tensor.int8_utils import _build_hadamard, _rotate_activation
     g = torch.Generator().manual_seed(0)
     H = _build_hadamard(256, dtype=torch.float32)
-    # every GEMM path: full + edge tiles (M=200), GEMV (M=1), the thin tiles (M=16: t16, 40: t32,
-    # 140: t32x64), and every rotq width (K=512: rotq1, 1024: rotq4, 2048: rotq8)
-    for M, N, K in ((200, 200, 512), (1, 200, 2048), (16, 200, 512), (40, 200, 1024), (140, 200, 512)):
+    # every GEMM path: full + edge tiles (M=200), GEMV (M=1), thin tiles (16, 40, 140),
+    # and every single-pass rotq width (512: rotq1, 1024: rotq4, 2048: rotq8, 8448: rotq16)
+    for M, N, K in ((200, 200, 512), (1, 200, 2048), (16, 200, 512), (40, 200, 1024),
+                    (140, 200, 512), (4, 64, 8448)):
         x = torch.randn(M, K, generator=g).to(torch.bfloat16)
         w = torch.randint(-127, 128, (N, K), generator=g, dtype=torch.int8)
         xr = _rotate_activation(x.float(), H, 256)
         ref = xr @ (w.float() * 0.01).t()
         q, scale = _quantize_activation(x.to("mps"), True)
-        out = _int8_matmul(q, scale, w.to("mps"), torch.tensor([0.01], device="mps"), None, torch.float32).cpu()
+        out = _int8_matmul(q, scale, w.to("mps"), torch.tensor([0.01], device="mps"), None, torch.bfloat16).cpu().float()
         err = ((out - ref).norm() / ref.norm()).item()
         if not err < 0.02:
             print(f"{TAG} self-check mismatch at {(M, N, K)} (rel err {err:.3g}); using comfy's int8 path.")
@@ -879,9 +1170,19 @@ def _kernel_params(self, input):
     if getattr(self, "pre_quant_scale", None) is not None:
         return None
 
+    qdata = w._qdata
+    if (qdata.dim() != 2 or qdata.dtype != torch.int8 or qdata.device.type != "mps"
+            or not qdata.is_contiguous() or qdata.shape[1] != input.shape[-1]):
+        return None
     params = w._params
     # the kernel reads row-major (N, K) codes: not transposed, not comfy-kitchen's tiled order
     if getattr(params, "transposed", False) or getattr(params, "tiled", False):
+        return None
+    wscale = getattr(params, "scale", None)
+    if wscale is None or wscale.device.type != "mps" or wscale.numel() not in (1, qdata.shape[0]):
+        return None
+    bias = getattr(self, "bias", None)
+    if bias is not None and (bias.device.type != "mps" or bias.numel() != qdata.shape[0]):
         return None
     convrot = getattr(params, "convrot", False)
     if convrot and getattr(params, "convrot_groupsize", 256) != 256:
@@ -914,8 +1215,15 @@ def _kernel_owns(linear, x):
     QuantizedTensor = _get_qtensor_cls()
     w = getattr(linear, "weight", None)
     if not (isinstance(w, QuantizedTensor) and getattr(w, "_layout_cls", None) == "TensorWiseINT8Layout"
-            and w.device.type == "mps" and isinstance(x, torch.Tensor) and x.device.type == "mps"
-            and x.dtype in _SUFFIX and not getattr(linear, "_full_precision_mm_config", False)):
+            and w.device.type == "mps" and isinstance(x, torch.Tensor) and not isinstance(x, QuantizedTensor)
+            and x.device.type == "mps" and x.dtype in _SUFFIX
+            and not getattr(linear, "_full_precision_mm_config", False)
+            and getattr(linear, "pre_quant_scale", None) is None
+            and not getattr(linear, "weight_function", None)
+            and not getattr(linear, "bias_function", None)):
+        return False
+    params = getattr(w, "_params", None)
+    if params is None or getattr(params, "transposed", False) or getattr(params, "tiled", False):
         return False
     return _int8_ready()
 
@@ -973,7 +1281,7 @@ def _maybe_dequant_weight(self, input):
         if w is None or getattr(w, "device", None) is None or w.device.type != "mps":
             return
         self._asfp8_deq_done = True
-        if getattr(self, "_full_precision_mm", False):
+        if getattr(self, "_full_precision_mm_config", False):
             return
         if len(getattr(self, "weight_function", [])) or len(getattr(self, "bias_function", [])):
             return
@@ -1100,30 +1408,52 @@ def install():
         # torch._int_mm in fp32 on MPS. getattr: a comfy without it must not abort install().
         orig_lia = getattr(ops, "linear_input_act", None)
         if orig_lia is not None and not getattr(orig_lia, "_asfp8_deq_wrapped", False):
+            from . import _upstream
+            _upstream.matches("comfy.ops:linear_input_act", orig_lia, TAG)
+            try:
+                import comfy.model_management as _mm
+            except Exception:
+                _mm = None
+            _ia_weight_ctx = getattr(ops, "_input_act_weight", None)
+
             def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
                                  residual=None, residual_scale=None):
                 if _dequant_enabled():
                     _maybe_dequant_weight(linear, x)
-                if _kernel_owns(linear, x):
-                    if (input_act in ("gelu_tanh", "swiglu") and _lib is not None
+                if not (_mm is not None and getattr(_mm, "in_training", False)) and _kernel_owns(linear, x):
+                    if (input_act in ("gelu_tanh", "swiglu", "situ", "rms_norm") and _lib is not None
                             and x.dtype in _ACT_SUFFIX and x.numel() > 0 and fused_ok()):
+                        halves = input_act in ("swiglu", "situ")
                         K_in = x.shape[-1]
-                        K_out = K_in // 2 if input_act == "swiglu" else K_in
-                        if (K_out > 0 and K_out <= 16384 and K_out % 256 == 0
-                                and (input_act != "swiglu" or K_in % 2 == 0)):
+                        K_out = K_in // 2 if halves else K_in
+                        if (K_out > 0 and K_out % 256 == 0
+                                and (not halves or K_in % 2 == 0)
+                                and (input_act != "rms_norm" or K_out <= 16384)):
                             kp = _kernel_params(linear, x if K_out == K_in else x[..., :K_out])
                             if kp is not None and kp[0].shape[1] == K_out and _act_ready():
                                 w, convrot = kp
                                 out = act_out = None
-                                try:
-                                    if can_direct_int8(linear):
-                                        _, q, scale = _fused_act_rotq(x, input_act, convrot, write_out=False)
-                                        out = _int8_linear_from_q(q, scale, w._qdata, w._params.scale,
-                                                                  linear.bias, x.shape[:-1], x.dtype)
-                                    else:
-                                        act_out, q, scale = _fused_act_rotq(x, input_act, convrot, write_out=True)
-                                except Exception as e:
-                                    fused_failed("linear_input_act", e)
+                                with (_ia_weight_ctx(x, input_act, act_weight, act_eps)
+                                      if (input_act == "rms_norm" and _ia_weight_ctx is not None)
+                                      else contextlib.nullcontext((act_weight, act_eps))) as (w_act, eps_act):
+                                    w_ok = (input_act != "rms_norm" or w_act is None
+                                            or (isinstance(w_act, torch.Tensor) and w_act.ndim == 1
+                                                and w_act.shape[0] == K_out))
+                                    if w_ok:
+                                        try:
+                                            if can_direct_int8(linear):
+                                                _, q, scale = _fused_act_rotq(
+                                                    x, input_act, convrot, write_out=False,
+                                                    act_weight=w_act, act_eps=eps_act)
+                                                out = _int8_linear_from_q(
+                                                    q, scale, w._qdata, w._params.scale,
+                                                    linear.bias, x.shape[:-1], x.dtype)
+                                            else:
+                                                act_out, q, scale = _fused_act_rotq(
+                                                    x, input_act, convrot, write_out=True,
+                                                    act_weight=w_act, act_eps=eps_act)
+                                        except Exception as e:
+                                            fused_failed("linear_input_act", e)
                                 if act_out is not None:
                                     # the module call (outside the try) keeps its hooks, e.g. a bypass LoRA
                                     with shared_activation(act_out, (convrot, q, scale)):

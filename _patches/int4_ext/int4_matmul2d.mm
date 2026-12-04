@@ -36,7 +36,18 @@ using namespace mpp::tensor_ops;
 // register spill), and tg_i4 threadgroup staging is 2-4x worse at every config
 // (B is already read once per m-block, so staging adds copies and barriers
 // without removing traffic).
-constant constexpr int BM = 128, BN = 128, NSG = 8;
+constant constexpr int BM = 128, BN = 128, NSG = 8, GM = 32;
+
+inline void swizzle_tile(int tgid_x, int M, int N, thread int& m0, thread int& n0) {
+    const int tiles_m = (M + BM - 1) / BM;
+    const int tiles_n = (N + BN - 1) / BN;
+    const int per = GM * tiles_n;
+    const int first = (tgid_x / per) * GM;
+    const int t = tgid_x % per;
+    const int gsz = min(GM, tiles_m - first);
+    n0 = (t / gsz) * BN;
+    m0 = (first + t % gsz) * BM;
+}
 
 // C[M,N] int32 = A[M,K] int8 @ Wᵀ where W is [N,K] packed int4 (K/2 bytes/row).
 kernel void gemm_i8i4_nt(
@@ -48,13 +59,13 @@ kernel void gemm_i8i4_nt(
     constant int& K [[buffer(5)]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
-    const int m0 = int(tgid.x) * BM;
-    const int n0 = int(tgid.y) * BN;
+    int m0, n0;
+    swizzle_tile(int(tgid.x), M, N, m0, n0);
     if (m0 >= M || n0 >= N) return;
 
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, static_cast<int>(dynamic_extent), false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<NSG>> op;
 
     auto mA = tensor<device signed char, dextents<int,2>, tensor_inline>(
@@ -64,12 +75,9 @@ kernel void gemm_i8i4_nt(
     using AT = __tensor_ops_detail::__remove_addrspace_t<decltype(mA)>;
     using BT = __tensor_ops_detail::__remove_addrspace_t<decltype(mB)>;
     auto cC = op.get_destination_cooperative_tensor<AT, BT, int>();
-    for (uint16_t i = 0; i < cC.get_capacity(); ++i)
-        if (cC.is_valid_element(i)) cC[i] = 0;
-
     op.run(mA, mB, cC);
 
-    device int* Cb = C + ulong(m0)*N + n0;
+    device int* __restrict Cb = C + ulong(m0)*N + n0;
     for (uint16_t i = 0; i < cC.get_capacity(); ++i) {
         if (!cC.is_valid_element(i)) continue;
         auto idx = cC.get_multidimensional_index(i);
@@ -89,13 +97,13 @@ kernel void gemm_bf16i4_nt(
     constant int& K [[buffer(5)]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
-    const int m0 = int(tgid.x) * BM;
-    const int n0 = int(tgid.y) * BN;
+    int m0, n0;
+    swizzle_tile(int(tgid.x), M, N, m0, n0);
     if (m0 >= M || n0 >= N) return;
 
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, static_cast<int>(dynamic_extent), false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<NSG>> op;
 
     auto mA = tensor<device bfloat, dextents<int,2>, tensor_inline>(
@@ -105,12 +113,9 @@ kernel void gemm_bf16i4_nt(
     using AT = __tensor_ops_detail::__remove_addrspace_t<decltype(mA)>;
     using BT = __tensor_ops_detail::__remove_addrspace_t<decltype(mB)>;
     auto cC = op.get_destination_cooperative_tensor<AT, BT, float>();
-    for (uint16_t i = 0; i < cC.get_capacity(); ++i)
-        if (cC.is_valid_element(i)) cC[i] = 0.0f;
-
     op.run(mA, mB, cC);
 
-    device float* Cb = C + ulong(m0)*N + n0;
+    device float* __restrict Cb = C + ulong(m0)*N + n0;
     for (uint16_t i = 0; i < cC.get_capacity(); ++i) {
         if (!cC.is_valid_element(i)) continue;
         auto idx = cC.get_multidimensional_index(i);
@@ -130,19 +135,19 @@ kernel void gemm_i8i4_fused_nt(
     constant int& M [[buffer(3)]],
     constant int& N [[buffer(4)]],
     constant int& K [[buffer(5)]],
-    device float* x_scale [[buffer(6)]],   // [M] per-row activation scale
-    device float* w_scale [[buffer(7)]],   // [N] per-row weight scale
-    device bfloat* bias [[buffer(8)]],     // [N] or unused
+    const device float* x_scale [[buffer(6)]],   // [M] per-row activation scale
+    const device float* w_scale [[buffer(7)]],   // [N] per-row weight scale
+    const device bfloat* bias [[buffer(8)]],     // [N] or unused
     constant int& has_bias [[buffer(9)]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
-    const int m0 = int(tgid.x) * BM;
-    const int n0 = int(tgid.y) * BN;
+    int m0, n0;
+    swizzle_tile(int(tgid.x), M, N, m0, n0);
     if (m0 >= M || n0 >= N) return;
 
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, static_cast<int>(dynamic_extent), false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<NSG>> op;
 
     auto mA = tensor<device signed char, dextents<int,2>, tensor_inline>(
@@ -152,12 +157,10 @@ kernel void gemm_i8i4_fused_nt(
     using AT = __tensor_ops_detail::__remove_addrspace_t<decltype(mA)>;
     using BT = __tensor_ops_detail::__remove_addrspace_t<decltype(mB)>;
     auto cC = op.get_destination_cooperative_tensor<AT, BT, int>();
-    for (uint16_t i = 0; i < cC.get_capacity(); ++i)
-        if (cC.is_valid_element(i)) cC[i] = 0;
-
     op.run(mA, mB, cC);
 
-    device bfloat* Cb = C + ulong(m0)*N + n0;
+    // Split load+compute from device stores (preserves exact bf16 bit pattern).
+    #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cC.get_capacity(); ++i) {
         if (!cC.is_valid_element(i)) continue;
         auto idx = cC.get_multidimensional_index(i);
@@ -166,7 +169,16 @@ kernel void gemm_i8i4_fused_nt(
         float acc = float(cC[i]) * x_scale[m0 + r] * w_scale[n0 + c];
         bfloat v = bfloat(acc);
         if (has_bias) v = v + bias[n0 + c];
-        Cb[ulong(r)*N + c] = v;
+        cC[i] = int(as_type<ushort>(v));
+    }
+    device bfloat* __restrict Cb = C + ulong(m0)*N + n0;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cC.get_capacity(); ++i) {
+        if (!cC.is_valid_element(i)) continue;
+        auto idx = cC.get_multidimensional_index(i);
+        const int r = int(idx[1]), c = int(idx[0]);
+        if (m0 + r >= M || n0 + c >= N) continue;
+        Cb[ulong(r)*N + c] = as_type<bfloat>(ushort(cC[i]));
     }
 }
 )MTL";
@@ -241,7 +253,7 @@ static void dispatch_nt(id<MTLComputePipelineState> pso,
     const NSUInteger bOff = w4.storage_offset() * w4.element_size();
     const NSUInteger cOff = C.storage_offset() * C.element_size();
     const int BM = 128, BN = 128, NSG = 8;  // must match kSrc
-    const NSUInteger gx = (M + BM - 1) / BM, gy = (N + BN - 1) / BN;
+    const NSUInteger ntiles = (NSUInteger)((M + BM - 1) / BM) * (NSUInteger)((N + BN - 1) / BN);
     dispatch_sync(stream->queue(), ^(){
         @autoreleasepool {
             id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
@@ -252,11 +264,10 @@ static void dispatch_nt(id<MTLComputePipelineState> pso,
             [enc setBytes:&M length:sizeof(int) atIndex:3];
             [enc setBytes:&N length:sizeof(int) atIndex:4];
             [enc setBytes:&K length:sizeof(int) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(ntiles, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(NSG * 32, 1, 1)];
         }
     });
-    stream->synchronize(SyncType::COMMIT_AND_WAIT);
 }
 
 // C[M,N] int32 = A[M,K] int8 @ Wᵀ, W packed int4 [N, K/2] uint8.
@@ -268,7 +279,13 @@ torch::Tensor i8i4_matmul2d_nt(torch::Tensor a_i8, torch::Tensor w4, int64_t K, 
     TORCH_CHECK(a_i8.is_contiguous() && w4.is_contiguous(), "inputs must be contiguous");
     TORCH_CHECK(K % 2 == 0, "K must be even");
     const int M = (int)a_i8.size(0);
-    auto C = torch::zeros({(long)M, (long)N}, a_i8.options().dtype(torch::kInt32));
+    if (M == 0 || N == 0) {
+        return torch::empty({(long)M, (long)N}, a_i8.options().dtype(torch::kInt32));
+    }
+    if (K == 0) {
+        return torch::zeros({(long)M, (long)N}, a_i8.options().dtype(torch::kInt32));
+    }
+    auto C = torch::empty({(long)M, (long)N}, a_i8.options().dtype(torch::kInt32));
     dispatch_nt(get_pso("gemm_i8i4_nt", &g_pso_i8i4), a_i8, w4, C, M, (int)N, (int)K);
     return C;
 }
@@ -282,7 +299,13 @@ torch::Tensor bf16i4_matmul2d_nt(torch::Tensor a_bf, torch::Tensor w4, int64_t K
     TORCH_CHECK(a_bf.is_contiguous() && w4.is_contiguous(), "inputs must be contiguous");
     TORCH_CHECK(K % 2 == 0, "K must be even");
     const int M = (int)a_bf.size(0);
-    auto C = torch::zeros({(long)M, (long)N}, a_bf.options().dtype(torch::kFloat32));
+    if (M == 0 || N == 0) {
+        return torch::empty({(long)M, (long)N}, a_bf.options().dtype(torch::kFloat32));
+    }
+    if (K == 0) {
+        return torch::zeros({(long)M, (long)N}, a_bf.options().dtype(torch::kFloat32));
+    }
+    auto C = torch::empty({(long)M, (long)N}, a_bf.options().dtype(torch::kFloat32));
     dispatch_nt(get_pso("gemm_bf16i4_nt", &g_pso_bf16i4), a_bf, w4, C, M, (int)N, (int)K);
     return C;
 }
@@ -313,6 +336,9 @@ torch::Tensor i8i4_linear_fused_nt(torch::Tensor a_i8, torch::Tensor w4,
     } else {
         b = w_scale;  // placeholder binding, never read (has_bias=0)
     }
+    if (M == 0 || N == 0) {
+        return torch::empty({(long)M, (long)N}, a_i8.options().dtype(torch::kBFloat16));
+    }
     auto C = torch::empty({(long)M, (long)N}, a_i8.options().dtype(torch::kBFloat16));
 
     id<MTLComputePipelineState> pso = get_pso("gemm_i8i4_fused_nt", &g_pso_i8i4_fused);
@@ -331,7 +357,7 @@ torch::Tensor i8i4_linear_fused_nt(torch::Tensor a_i8, torch::Tensor w4,
     const NSUInteger biOff = b.storage_offset() * b.element_size();
     int Mi = M, Ni = (int)N, Ki = (int)K, hb = has_bias;
     const int BM = 128, BN = 128, NSG = 8;  // must match kSrc
-    const NSUInteger gx = (M + BM - 1) / BM, gy = (N + BN - 1) / BN;
+    const NSUInteger ntiles = (NSUInteger)((M + BM - 1) / BM) * (NSUInteger)((N + BN - 1) / BN);
     dispatch_sync(stream->queue(), ^(){
         @autoreleasepool {
             id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
@@ -346,7 +372,7 @@ torch::Tensor i8i4_linear_fused_nt(torch::Tensor a_i8, torch::Tensor w4,
             [enc setBuffer:wsBuf offset:wsOff atIndex:7];
             [enc setBuffer:biBuf offset:biOff atIndex:8];
             [enc setBytes:&hb length:sizeof(int) atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(ntiles, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(NSG * 32, 1, 1)];
         }
     });

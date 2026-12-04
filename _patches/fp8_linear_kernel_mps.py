@@ -90,6 +90,17 @@ def _self_check():
             w.to("mps").contiguous().view(torch.uint8), d)
         rel = ((native - ref).abs().max() / (ref.abs().max() + 1e-9)).item()
         _self_ok = rel < 5e-2
+        if _self_ok and hasattr(_kernel, "fp8_linear_fused_nt"):
+            sc = (torch.rand(d, generator=g) * 0.5 + 0.5).to("mps")
+            bi = (torch.randn(d, generator=g) * 0.1).to("mps")
+            fused = _kernel.fp8_linear_fused_nt(
+                a.to("mps").to(torch.float16).contiguous(),
+                w.to("mps").contiguous().view(torch.uint8), sc, bi, 0, d)
+            ref_fused = (ref * sc.unsqueeze(0) + bi.unsqueeze(0)).to(torch.bfloat16)
+            rel_f = ((fused.float() - ref_fused.float()).abs().max() / (ref_fused.float().abs().max() + 1e-9)).item()
+            _self_ok = rel_f < 5e-2
+            if not _self_ok:
+                rel = rel_f
         if not _self_ok:
             print(f"{TAG} self-check failed (rel={rel:.4f}); using LUT path.")
     except Exception as e:
@@ -103,6 +114,9 @@ def _verify():
     return _ensure_kernel() is not None and _self_check()
 
 
+_OUT_DTYPE_CODE = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2}
+
+
 def _fp8_linear_kernel(input, qdata, scale_weight, bias):
     """half(input) x fp8 weight bytes -> f32, * scale, + bias, back to input.dtype.
 
@@ -113,17 +127,22 @@ def _fp8_linear_kernel(input, qdata, scale_weight, bias):
     x2 = input.reshape(-1, input.shape[-1])
     a_half = x2.to(torch.float16).contiguous()
     w_u8 = qdata.contiguous().view(torch.uint8)
-    out = _kernel.fp8_matmul2d_nt(a_half, w_u8, N)            # [M,N] f32
-    scale_f = scale_weight.to(device=out.device, dtype=torch.float32)
+    scale_f = scale_weight.to(device=a_half.device, dtype=torch.float32).reshape(-1).contiguous()
     n_scale = scale_f.numel()
+    if n_scale not in (1, N):
+        raise ValueError(f"unexpected weight scale numel={n_scale} (N={N})")
+    dt_code = _OUT_DTYPE_CODE.get(input.dtype)
+    if dt_code is not None and hasattr(_kernel, "fp8_linear_fused_nt"):
+        bias_f = bias.to(device=a_half.device, dtype=torch.float32).reshape(-1).contiguous() if bias is not None else None
+        out = _kernel.fp8_linear_fused_nt(a_half, w_u8, scale_f, bias_f, dt_code, N)
+        return out.reshape(*orig_shape[:-1], N)
+    out = _kernel.fp8_matmul2d_nt(a_half, w_u8, N)            # [M,N] f32
     if n_scale == 1:
         out = out * scale_f.reshape(())                       # tensorwise dequant
-    elif n_scale == N:
-        out = out * scale_f.reshape(1, N)                     # per-channel dequant
     else:
-        raise ValueError(f"unexpected weight scale numel={n_scale} (N={N})")
+        out = out * scale_f.reshape(1, N)                     # per-channel dequant
     if bias is not None:
-        out = out + bias.to(torch.float32)
+        out = out + bias.to(device=out.device, dtype=torch.float32)
     return out.to(input.dtype).reshape(*orig_shape[:-1], N)
 
 

@@ -6,6 +6,7 @@
 # Test suite + dev/research harnesses
 tests/
 conftest.py
+_patches/int4_ext/int4_tune.mm
 
 .claude/
 .omc/

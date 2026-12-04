@@ -6,13 +6,89 @@ process stalls every later build.
 """
 
 import atexit
+import hashlib
 import os
+import shutil
+import sys
 import threading
 import time
 from . import _env
 
 # seconds for one cold build (ASFP8_EXT_BUILD_TIMEOUT; <=0 disables the watchdog)
 BUILD_TIMEOUT_DEFAULT = 600.0
+
+
+def default_nospace_root():
+    """Per-user build cache under /tmp (avoids spaces in ComfyUI/venv paths and multi-user clashes)."""
+    try:
+        return f"/tmp/asfp8_build_{os.getuid()}"
+    except AttributeError:
+        return "/tmp/asfp8_build"
+
+
+def nospace_torch_lib(root):
+    """Return a no-space path to torch/lib (via an atomic per-target symlink if needed)."""
+    import torch.utils.cpp_extension as cpp
+    real = cpp.TORCH_LIB_PATH
+    if " " not in real:
+        return real
+    os.makedirs(root, exist_ok=True)
+    h = hashlib.sha256(real.encode("utf-8")).hexdigest()[:8]
+    link = os.path.join(root, f"torchlib_{h}")
+    if os.path.islink(link):
+        try:
+            if os.readlink(link) == real:
+                return link
+        except OSError:
+            pass
+    tmp_link = f"{link}.{os.getpid()}.{threading.get_ident()}"
+    try:
+        if os.path.lexists(tmp_link):
+            os.unlink(tmp_link)
+        os.symlink(real, tmp_link)
+        os.replace(tmp_link, link)
+    except OSError:
+        try:
+            if os.path.lexists(tmp_link):
+                os.unlink(tmp_link)
+        except OSError:
+            pass
+        return real
+    return link
+
+
+def ensure_ninja(tag, disabled_label, which=None):
+    """Ensure the `ninja` binary is discoverable on PATH (falling back to the pip `ninja` package)."""
+    if which is None:
+        which = shutil.which
+    if which("ninja") is None:
+        try:
+            import ninja  # ships a bundled `ninja` executable
+            bin_dir = getattr(ninja, "BIN_DIR", None) or os.path.join(
+                os.path.dirname(ninja.__file__), "data", "bin"
+            )
+            if os.path.isdir(bin_dir):
+                _env.prepend_path(bin_dir)
+        except Exception as e:
+            print(f"{tag} ninja not importable ({e!r}); {disabled_label} disabled.")
+            return False
+    if which("ninja") is None:
+        print(f"{tag} ninja binary not found on PATH; {disabled_label} disabled "
+              "(pip install ninja into the ComfyUI venv).")
+        return False
+    return True
+
+
+def versioned_build_dir(root, prefix, torch_version, src_path):
+    """Build directory isolated by torch version, Python ABI, and source digest."""
+    py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    try:
+        with open(src_path, "rb") as f:
+            src_hash = hashlib.sha256(f.read()).hexdigest()[:8]
+    except OSError:
+        src_hash = "unknown"
+    safe_tv = str(torch_version).replace(" ", "_").replace("/", "_")
+    return os.path.join(root, f"{prefix}-torch{safe_tv}-{py_tag}-{src_hash}")
 
 
 def _build_timeout():

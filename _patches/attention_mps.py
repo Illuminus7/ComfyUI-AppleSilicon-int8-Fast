@@ -31,7 +31,7 @@ constant constexpr int OCAP = BQ * D / (NSG * 32);           // O elements per t
 
 // q/k/v: [B, H, L, D], any batch/head/row strides (D contiguous); o: [B, Lq, H, D].
 // P = {Lq, Lk, H, gqa, q strides (b, h, l), k strides, v strides}
-template <typename T>
+template <typename T, bool CAUSAL>
 inline void attn(device T* Q, device T* K, device T* V, device T* O, constant long* P, float scale,
                  uint3 tgid, uint tid, threadgroup float* Ss, threadgroup half* Ps, threadgroup float* rowbuf,
                  threadgroup uint* rescale) {
@@ -66,36 +66,51 @@ inline void attn(device T* Q, device T* K, device T* V, device T* O, constant lo
   const int row = tid / TPR, c0 = (tid % TPR) * CPT;
   float m = -FLT_MAX, l = 0.0f;
   const float sl2 = scale * M_LOG2E_F;
+  const int Lk_eff = CAUSAL ? min(Lk, q0 + qr) : Lk;
   if (tid == 0) rescale[0] = 0;
-  for (int kb = 0, it = 0; kb < Lk; kb += BKV, ++it) {
-    const int kr = min(BKV, Lk - kb);
-    auto tK = tensor(Kp + kb * ksl, dextents<int, 2>{D, kr}, array<int, 2>{1, ksl});
+  for (int kb = 0, it = 0; kb < Lk_eff; kb += BKV, ++it) {
+    const int kr = min(BKV, Lk_eff - kb);
+    auto tK = tensor(Kp + long(kb) * ksl, dextents<int, 2>{D, kr}, array<int, 2>{1, ksl});
     qk.run(tQ, tK, tS);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) rescale[(it + 1) & 1] = 0;   // last read in the previous block, before this barrier
     const threadgroup float4* sr = (const threadgroup float4*)(Ss + row * BKV + c0);
     float sv[CPT];
     for (int j = 0; j < CPT / 4; ++j) {
-      const float4 t = sr[j];
+      const float4 t = sr[j] * sl2;
       sv[4 * j] = t.x; sv[4 * j + 1] = t.y; sv[4 * j + 2] = t.z; sv[4 * j + 3] = t.w;
     }
-    if (kr < BKV) for (int j = 0; j < CPT; ++j) if (c0 + j >= kr) sv[j] = -FLT_MAX;
+    const int lim = CAUSAL ? min(kr, q0 + row - kb + 1) : kr;
+    if (lim < BKV) for (int j = 0; j < CPT; ++j) if (c0 + j >= lim) sv[j] = -FLT_MAX;
     float bm = -FLT_MAX;
     for (int j = 0; j < CPT; ++j) bm = max(bm, sv[j]);
     for (int o = 1; o < TPR; o <<= 1) bm = max(bm, simd_shuffle_xor(bm, ushort(o)));
     // keep the stale max unless the block's beats it by 2^8: p <= 256 still fits P, O and l share
     // the offset so the result is unchanged, and most blocks then skip rescaling O
-    const bool moved = bm * sl2 > m + 8.0f;
-    const float mn = moved ? bm * sl2 : m;
-    const float alpha = fast::exp2(m - mn);
+    const bool moved = bm > m + 8.0f;
+    const float mn = moved ? bm : m;
+    const float alpha = moved ? fast::exp2(m - mn) : 1.0f;
     m = mn;
     float bs = 0.0f;
     threadgroup half4* pr = (threadgroup half4*)(Ps + row * BKV + c0);
-    for (int j = 0; j < CPT / 4; ++j) {
-      const float4 p = float4(fast::exp2(sv[4 * j] * sl2 - mn), fast::exp2(sv[4 * j + 1] * sl2 - mn),
-                              fast::exp2(sv[4 * j + 2] * sl2 - mn), fast::exp2(sv[4 * j + 3] * sl2 - mn));
-      bs += p.x + p.y + p.z + p.w;
-      pr[j] = half4(p);
+    if (lim < BKV) {
+      for (int j = 0; j < CPT / 4; ++j) {
+        const int base_c = c0 + 4 * j;
+        const bool4 mc = int4(base_c, base_c + 1, base_c + 2, base_c + 3) < lim;
+        const float4 p = select(float4(0.0f),
+                                float4(fast::exp2(sv[4 * j] - mn), fast::exp2(sv[4 * j + 1] - mn),
+                                       fast::exp2(sv[4 * j + 2] - mn), fast::exp2(sv[4 * j + 3] - mn)),
+                                mc);
+        bs += p.x + p.y + p.z + p.w;
+        pr[j] = half4(p);
+      }
+    } else {
+      for (int j = 0; j < CPT / 4; ++j) {
+        const float4 p = float4(fast::exp2(sv[4 * j] - mn), fast::exp2(sv[4 * j + 1] - mn),
+                                fast::exp2(sv[4 * j + 2] - mn), fast::exp2(sv[4 * j + 3] - mn));
+        bs += p.x + p.y + p.z + p.w;
+        pr[j] = half4(p);
+      }
     }
     for (int o = 1; o < TPR; o <<= 1) bs += simd_shuffle_xor(bs, ushort(o));
     l = l * alpha + bs;
@@ -107,11 +122,11 @@ inline void attn(device T* Q, device T* K, device T* V, device T* O, constant lo
     if (rescale[it & 1]) for (uint16_t i = 0; i < OCAP; ++i) Oc[i] *= rowbuf[orow[i]];
     // the next block's first barrier also orders this PV read of Ps before Ps is rewritten
     auto tP = tensor(Ps, dextents<int, 2>{kr, BQ}, array<int, 2>{1, BKV});
-    auto tV = tensor(Vp + kb * vsl, dextents<int, 2>{D, kr}, array<int, 2>{1, vsl});
+    auto tV = tensor(Vp + long(kb) * vsl, dextents<int, 2>{D, kr}, array<int, 2>{1, vsl});
     pv.run(tP, tV, Oc);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid % TPR == 0) rowbuf[row] = 1.0f / l;
+  if (tid % TPR == 0) rowbuf[row] = 1.0f / max(l, 1e-30f);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   device T* Op = O + (long(b) * Lq + q0) * H * D + h * D;
   for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
@@ -121,7 +136,7 @@ inline void attn(device T* Q, device T* K, device T* V, device T* O, constant lo
   }
 }
 
-#define ATTN(NAME, T) \
+#define ATTN(NAME, T, CAUSAL) \
 kernel void NAME(device T* Q [[buffer(0)]], device T* K [[buffer(1)]], device T* V [[buffer(2)]], \
                  device T* O [[buffer(3)]], constant long* P [[buffer(4)]], constant float& scale [[buffer(5)]], \
                  uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
@@ -129,15 +144,18 @@ kernel void NAME(device T* Q [[buffer(0)]], device T* K [[buffer(1)]], device T*
   threadgroup half Ps[BQ * BKV]; \
   threadgroup float rowbuf[BQ]; \
   threadgroup uint rescale[2]; \
-  attn<T>(Q, K, V, O, P, scale, tgid, tid, Ss, Ps, rowbuf, rescale); \
+  attn<T, CAUSAL>(Q, K, V, O, P, scale, tgid, tid, Ss, Ps, rowbuf, rescale); \
 }
-ATTN(attn_bf16, bfloat)
-ATTN(attn_f16, half)
+ATTN(attn_bf16, bfloat, false)
+ATTN(attn_f16, half, false)
+ATTN(attn_bf16_causal, bfloat, true)
+ATTN(attn_f16_causal, half, true)
 """
 
 # Optimized D=128 BF16/F16 flash attention: keeps QK^T scores Sc register-resident (eliminating the
 # 16 KB Si threadgroup buffer), stages Q into Qs (zero-padded static slice), rescales Oc directly in
 # registers, defers cross-SG l reduction until after the K loop, and writes Ps/O vectorized.
+# Supports both non-causal and lossless causal masking (skipping upper-triangle key blocks).
 # Automatically falls back to _MSL if _verify(128) ever sees a layout mismatch on future hardware.
 _MSL_REGS_D128 = r"""
 #include <metal_stdlib>
@@ -147,7 +165,7 @@ using namespace mpp::tensor_ops;
 
 constant constexpr int BQ = 32, BKV = 128, NSG = 4, D = 128, SG_COL = 4;
 
-template <typename T>
+template <typename T, bool CAUSAL>
 inline void attn_regs_d128(device T* Q, device T* K, device T* V, device T* O,
                            constant long* P, float scale, uint3 tgid, uint tid, uint sg, uint lane,
                            threadgroup half* Ps, threadgroup float* red, threadgroup T* Qs) {
@@ -205,7 +223,8 @@ inline void attn_regs_d128(device T* Q, device T* K, device T* V, device T* O,
   const int sg_col = int(sg);
   const bool is_row_leader = ((lane & 9) == 0);
 
-  const int Lk_full = (Lk / BKV) * BKV;
+  const int Lk_eff = CAUSAL ? min(Lk, q0 + qr) : Lk;
+  const int Lk_full = CAUSAL ? min(Lk_eff / BKV, (q0 + 1) / BKV) * BKV : (Lk_eff / BKV) * BKV;
   for (int kb = 0; kb < Lk_full; kb += BKV) {
     auto tK_s = tK_full.template slice<D, BKV>(0, kb);
     qk.run(tQ, tK_s, Sc);
@@ -273,21 +292,29 @@ inline void attn_regs_d128(device T* Q, device T* K, device T* V, device T* O,
     auto tV_s = tV_full.template slice<D, BKV>(0, kb);
     pv.run(tP_static, tV_s, Oc);
   }
-  if (Lk_full < Lk) {
-    const int kb = Lk_full, kr = Lk - kb;
+  for (int kb = Lk_full; kb < Lk_eff; kb += BKV) {
+    const int kr = min(BKV, Lk_eff - kb);
     auto tK_tail = tensor(Kp + long(kb) * ksl, dextents<int, 2>{D, kr}, array<int, 2>{1, ksl});
     qk.run(tQ, tK_tail, Sc);
 
-    const bool4 mc0 = int4(c0, c0 + 1, c0 + 2, c0 + 3) < kr;
-    const bool4 mc1 = int4(c1, c1 + 1, c1 + 2, c1 + 3) < kr;
-    float4 s00 = select(float4(-FLT_MAX), float4(Sc[0],  Sc[1],  Sc[2],  Sc[3])  * sl2, mc0);
-    float4 s10 = select(float4(-FLT_MAX), float4(Sc[4],  Sc[5],  Sc[6],  Sc[7])  * sl2, mc0);
-    float4 s01 = select(float4(-FLT_MAX), float4(Sc[8],  Sc[9],  Sc[10], Sc[11]) * sl2, mc1);
-    float4 s11 = select(float4(-FLT_MAX), float4(Sc[12], Sc[13], Sc[14], Sc[15]) * sl2, mc1);
-    float4 s20 = select(float4(-FLT_MAX), float4(Sc[16], Sc[17], Sc[18], Sc[19]) * sl2, mc0);
-    float4 s30 = select(float4(-FLT_MAX), float4(Sc[20], Sc[21], Sc[22], Sc[23]) * sl2, mc0);
-    float4 s21 = select(float4(-FLT_MAX), float4(Sc[24], Sc[25], Sc[26], Sc[27]) * sl2, mc1);
-    float4 s31 = select(float4(-FLT_MAX), float4(Sc[28], Sc[29], Sc[30], Sc[31]) * sl2, mc1);
+    const int4 cv0 = int4(c0, c0 + 1, c0 + 2, c0 + 3);
+    const int4 cv1 = int4(c1, c1 + 1, c1 + 2, c1 + 3);
+    const int lim0 = CAUSAL ? min(kr, q0 + r0 - kb + 1) : kr;
+    const int lim1 = CAUSAL ? min(kr, q0 + r1 - kb + 1) : kr;
+    const int lim2 = CAUSAL ? min(kr, q0 + r2 - kb + 1) : kr;
+    const int lim3 = CAUSAL ? min(kr, q0 + r3 - kb + 1) : kr;
+    const bool4 m00 = cv0 < lim0, m01 = cv1 < lim0;
+    const bool4 m10 = cv0 < lim1, m11 = cv1 < lim1;
+    const bool4 m20 = cv0 < lim2, m21 = cv1 < lim2;
+    const bool4 m30 = cv0 < lim3, m31 = cv1 < lim3;
+    float4 s00 = select(float4(-FLT_MAX), float4(Sc[0],  Sc[1],  Sc[2],  Sc[3])  * sl2, m00);
+    float4 s10 = select(float4(-FLT_MAX), float4(Sc[4],  Sc[5],  Sc[6],  Sc[7])  * sl2, m10);
+    float4 s01 = select(float4(-FLT_MAX), float4(Sc[8],  Sc[9],  Sc[10], Sc[11]) * sl2, m01);
+    float4 s11 = select(float4(-FLT_MAX), float4(Sc[12], Sc[13], Sc[14], Sc[15]) * sl2, m11);
+    float4 s20 = select(float4(-FLT_MAX), float4(Sc[16], Sc[17], Sc[18], Sc[19]) * sl2, m20);
+    float4 s30 = select(float4(-FLT_MAX), float4(Sc[20], Sc[21], Sc[22], Sc[23]) * sl2, m30);
+    float4 s21 = select(float4(-FLT_MAX), float4(Sc[24], Sc[25], Sc[26], Sc[27]) * sl2, m21);
+    float4 s31 = select(float4(-FLT_MAX), float4(Sc[28], Sc[29], Sc[30], Sc[31]) * sl2, m31);
 
     float4 mx0 = max(s00, s01), mx1 = max(s10, s11), mx2 = max(s20, s21), mx3 = max(s30, s31);
     float bm0 = max(max(mx0.x, mx0.y), max(mx0.z, mx0.w));
@@ -325,10 +352,10 @@ inline void attn_regs_d128(device T* Q, device T* K, device T* V, device T* O,
       if (mv3) { Oc[20]*=a3; Oc[21]*=a3; Oc[22]*=a3; Oc[23]*=a3; Oc[28]*=a3; Oc[29]*=a3; Oc[30]*=a3; Oc[31]*=a3; }
     }
 
-    float4 p00 = select(float4(0.0f), fast::exp2(s00 - mn0), mc0), p01 = select(float4(0.0f), fast::exp2(s01 - mn0), mc1);
-    float4 p10 = select(float4(0.0f), fast::exp2(s10 - mn1), mc0), p11 = select(float4(0.0f), fast::exp2(s11 - mn1), mc1);
-    float4 p20 = select(float4(0.0f), fast::exp2(s20 - mn2), mc0), p21 = select(float4(0.0f), fast::exp2(s21 - mn2), mc1);
-    float4 p30 = select(float4(0.0f), fast::exp2(s30 - mn3), mc0), p31 = select(float4(0.0f), fast::exp2(s31 - mn3), mc1);
+    float4 p00 = select(float4(0.0f), fast::exp2(s00 - mn0), m00), p01 = select(float4(0.0f), fast::exp2(s01 - mn0), m01);
+    float4 p10 = select(float4(0.0f), fast::exp2(s10 - mn1), m10), p11 = select(float4(0.0f), fast::exp2(s11 - mn1), m11);
+    float4 p20 = select(float4(0.0f), fast::exp2(s20 - mn2), m20), p21 = select(float4(0.0f), fast::exp2(s21 - mn2), m21);
+    float4 p30 = select(float4(0.0f), fast::exp2(s30 - mn3), m30), p31 = select(float4(0.0f), fast::exp2(s31 - mn3), m31);
     *(threadgroup half4*)(Ps + r0 * BKV + c0) = half4(p00); *(threadgroup half4*)(Ps + r0 * BKV + c1) = half4(p01);
     *(threadgroup half4*)(Ps + r1 * BKV + c0) = half4(p10); *(threadgroup half4*)(Ps + r1 * BKV + c1) = half4(p11);
     *(threadgroup half4*)(Ps + r2 * BKV + c0) = half4(p20); *(threadgroup half4*)(Ps + r2 * BKV + c1) = half4(p21);
@@ -355,10 +382,10 @@ inline void attn_regs_d128(device T* Q, device T* K, device T* V, device T* O,
     red[sg_col * BQ + r2] = l2; red[sg_col * BQ + r3] = l3;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float il0 = 1.0f / (red[r0] + red[BQ + r0] + red[2*BQ + r0] + red[3*BQ + r0]);
-  float il1 = 1.0f / (red[r1] + red[BQ + r1] + red[2*BQ + r1] + red[3*BQ + r1]);
-  float il2 = 1.0f / (red[r2] + red[BQ + r2] + red[2*BQ + r2] + red[3*BQ + r2]);
-  float il3 = 1.0f / (red[r3] + red[BQ + r3] + red[2*BQ + r3] + red[3*BQ + r3]);
+  float il0 = 1.0f / max(red[r0] + red[BQ + r0] + red[2*BQ + r0] + red[3*BQ + r0], 1e-30f);
+  float il1 = 1.0f / max(red[r1] + red[BQ + r1] + red[2*BQ + r1] + red[3*BQ + r1], 1e-30f);
+  float il2 = 1.0f / max(red[r2] + red[BQ + r2] + red[2*BQ + r2] + red[3*BQ + r2], 1e-30f);
+  float il3 = 1.0f / max(red[r3] + red[BQ + r3] + red[2*BQ + r3] + red[3*BQ + r3], 1e-30f);
 
   device T* Op = O + (long(b) * Lq + q0) * H * D + h * D;
   const long ostride = long(H) * D;
@@ -380,7 +407,7 @@ inline void attn_regs_d128(device T* Q, device T* K, device T* V, device T* O,
   }
 }
 
-#define ATTN_REGS(NAME, T) \
+#define ATTN_REGS(NAME, T, CAUSAL) \
 kernel void NAME(device T* Q [[buffer(0)]], device T* K [[buffer(1)]], device T* V [[buffer(2)]], \
                  device T* O [[buffer(3)]], constant long* P [[buffer(4)]], constant float& scale [[buffer(5)]], \
                  uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
@@ -388,10 +415,290 @@ kernel void NAME(device T* Q [[buffer(0)]], device T* K [[buffer(1)]], device T*
   threadgroup half Ps[BQ * BKV]; \
   threadgroup float red[SG_COL * BQ]; \
   threadgroup T Qs[BQ * D]; \
-  attn_regs_d128<T>(Q, K, V, O, P, scale, tgid, tid, sg, lane, Ps, red, Qs); \
+  attn_regs_d128<T, CAUSAL>(Q, K, V, O, P, scale, tgid, tid, sg, lane, Ps, red, Qs); \
 }
-ATTN_REGS(attn_bf16, bfloat)
-ATTN_REGS(attn_f16, half)
+ATTN_REGS(attn_bf16, bfloat, false)
+ATTN_REGS(attn_f16, half, false)
+ATTN_REGS(attn_bf16_causal, bfloat, true)
+ATTN_REGS(attn_f16_causal, half, true)
+"""
+
+# Optimized D=64 BF16/F16 flash attention (LTX 2.5 audio, MiniMax H3 VAE, SDXL/Wan small heads):
+# Keeps QK^T scores Sc register-resident (eliminating 16 KB Ss), stages Q into Qs (4 KB), uses
+# layout-agnostic Oc row indexing via arow (zero extra barriers), and supports lossless causal mode.
+_MSL_REGS_D64 = r"""
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+constant constexpr int BQ = 32, BKV = 128, NSG = 4, D = 64, SG_COL = 4;
+constant constexpr int OCAP = BQ * D / (NSG * 32);
+
+template <typename T, bool CAUSAL>
+inline void attn_regs_d64(device T* Q, device T* K, device T* V, device T* O,
+                          constant long* P, float scale, uint3 tgid, uint tid, uint sg, uint lane,
+                          threadgroup half* Ps, threadgroup float* red, threadgroup float* arow,
+                          threadgroup uint* any_mv, threadgroup T* Qs) {
+  const int Lq = P[0], Lk = P[1], H = P[2], gqa = P[3];
+  const int b = tgid.z, tiles = (Lq + BQ - 1) / BQ, grp = int(tgid.x) % (tiles * gqa);
+  const int h = int(tgid.x) / (tiles * gqa) * gqa + grp % gqa, q0 = grp / gqa * BQ;
+  const int qr = min(BQ, Lq - q0);
+  device T* Qp = Q + b * P[4] + h * P[5] + q0 * P[6];
+  device T* Kp = K + b * P[7] + (h / gqa) * P[8];
+  device T* Vp = V + b * P[10] + (h / gqa) * P[11];
+  const int qsl = P[6], ksl = P[9], vsl = P[12];
+  const bool q_aligned = ((P[4] | P[5] | P[6]) & 3) == 0;
+
+  for (uint i = tid; i < (BQ * D) / 4; i += NSG * 32) {
+    const int r = int(i / (D / 4)), c = int(i % (D / 4)) * 4;
+    vec<T, 4> qv = vec<T, 4>(0);
+    if (r < qr) {
+      if (q_aligned) qv = *(const device vec<T, 4>*)(Qp + long(r) * qsl + c);
+      else {
+        const device T* rowp = Qp + long(r) * qsl + c;
+        qv = vec<T, 4>(rowp[0], rowp[1], rowp[2], rowp[3]);
+      }
+    }
+    *(threadgroup vec<T, 4>*)(Qs + r * D + c) = qv;
+  }
+  if (tid == 0) { any_mv[0] = 0; any_mv[1] = 0; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr auto dqk = matmul2d_descriptor(BQ, BKV, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<dqk, execution_simdgroups<NSG>> qk;
+  constexpr auto dpv = matmul2d_descriptor(BQ, D, BKV, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<dpv, execution_simdgroups<NSG>> pv;
+
+  auto tQ = tensor<threadgroup T, dextents<int32_t, 2>, tensor_inline>(Qs, dextents<int32_t, 2>(D, BQ)).template slice<D, BQ>(0, 0);
+  auto tK_full = tensor<device T, dextents<int32_t, 2>, tensor_inline>(Kp, dextents<int32_t, 2>(D, max(Lk, BKV)), array<int32_t, 2>{1, ksl});
+  auto tK_s0 = tK_full.template slice<D, BKV>(0, 0);
+  auto tP_static = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Ps, dextents<int32_t, 2>(BKV, BQ)).slice<BKV, BQ>(0, 0);
+  auto tV_full = tensor<device T, dextents<int32_t, 2>, tensor_inline>(Vp, dextents<int32_t, 2>(D, max(Lk, BKV)), array<int32_t, 2>{1, vsl});
+  auto tV_s0 = tV_full.template slice<D, BKV>(0, 0);
+
+  auto Sc = qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK_s0), float>();
+  auto Oc = pv.template get_destination_cooperative_tensor<decltype(tP_static), decltype(tV_s0), float>();
+  ushort orow[OCAP];
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < OCAP; ++i) {
+    Oc[i] = 0.0f;
+    orow[i] = Oc.get_multidimensional_index(i)[1];
+  }
+
+  const int r0 = Sc.get_multidimensional_index(ushort(0))[1];
+  const int r1 = Sc.get_multidimensional_index(ushort(4))[1];
+  const int r2 = Sc.get_multidimensional_index(ushort(16))[1];
+  const int r3 = Sc.get_multidimensional_index(ushort(20))[1];
+  const int c0 = Sc.get_multidimensional_index(ushort(0))[0];
+  const int c1 = Sc.get_multidimensional_index(ushort(8))[0];
+
+  const float sl2 = scale * M_LOG2E_F;
+  float m0 = -FLT_MAX, m1 = -FLT_MAX, m2 = -FLT_MAX, m3 = -FLT_MAX;
+  float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
+  const int sg_col = int(sg);
+  const bool is_row_leader = ((lane & 9) == 0);
+
+  const int Lk_eff = CAUSAL ? min(Lk, q0 + qr) : Lk;
+  const int Lk_full = CAUSAL ? min(Lk_eff / BKV, (q0 + 1) / BKV) * BKV : (Lk_eff / BKV) * BKV;
+  int it = 0;
+  for (int kb = 0; kb < Lk_full; kb += BKV, ++it) {
+    auto tK_s = tK_full.template slice<D, BKV>(0, kb);
+    qk.run(tQ, tK_s, Sc);
+
+    float4 s00 = float4(Sc[0],  Sc[1],  Sc[2],  Sc[3])  * sl2;
+    float4 s10 = float4(Sc[4],  Sc[5],  Sc[6],  Sc[7])  * sl2;
+    float4 s01 = float4(Sc[8],  Sc[9],  Sc[10], Sc[11]) * sl2;
+    float4 s11 = float4(Sc[12], Sc[13], Sc[14], Sc[15]) * sl2;
+    float4 s20 = float4(Sc[16], Sc[17], Sc[18], Sc[19]) * sl2;
+    float4 s30 = float4(Sc[20], Sc[21], Sc[22], Sc[23]) * sl2;
+    float4 s21 = float4(Sc[24], Sc[25], Sc[26], Sc[27]) * sl2;
+    float4 s31 = float4(Sc[28], Sc[29], Sc[30], Sc[31]) * sl2;
+
+    float4 mx0 = max(s00, s01), mx1 = max(s10, s11), mx2 = max(s20, s21), mx3 = max(s30, s31);
+    float bm0 = max(max(mx0.x, mx0.y), max(mx0.z, mx0.w));
+    float bm1 = max(max(mx1.x, mx1.y), max(mx1.z, mx1.w));
+    float bm2 = max(max(mx2.x, mx2.y), max(mx2.z, mx2.w));
+    float bm3 = max(max(mx3.x, mx3.y), max(mx3.z, mx3.w));
+    bm0 = max(bm0, simd_shuffle_xor(bm0, ushort(1))); bm0 = max(bm0, simd_shuffle_xor(bm0, ushort(8)));
+    bm1 = max(bm1, simd_shuffle_xor(bm1, ushort(1))); bm1 = max(bm1, simd_shuffle_xor(bm1, ushort(8)));
+    bm2 = max(bm2, simd_shuffle_xor(bm2, ushort(1))); bm2 = max(bm2, simd_shuffle_xor(bm2, ushort(8)));
+    bm3 = max(bm3, simd_shuffle_xor(bm3, ushort(1))); bm3 = max(bm3, simd_shuffle_xor(bm3, ushort(8)));
+
+    if (is_row_leader) {
+      red[sg_col * BQ + r0] = bm0; red[sg_col * BQ + r1] = bm1;
+      red[sg_col * BQ + r2] = bm2; red[sg_col * BQ + r3] = bm3;
+    }
+    if (tid == 0) any_mv[(it + 1) & 1] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bm0 = max(max(red[r0], red[BQ + r0]), max(red[2*BQ + r0], red[3*BQ + r0]));
+    bm1 = max(max(red[r1], red[BQ + r1]), max(red[2*BQ + r1], red[3*BQ + r1]));
+    bm2 = max(max(red[r2], red[BQ + r2]), max(red[2*BQ + r2], red[3*BQ + r2]));
+    bm3 = max(max(red[r3], red[BQ + r3]), max(red[2*BQ + r3], red[3*BQ + r3]));
+
+    const bool mv0 = bm0 > m0 + 8.0f, mv1 = bm1 > m1 + 8.0f, mv2 = bm2 > m2 + 8.0f, mv3 = bm3 > m3 + 8.0f;
+    const float mn0 = mv0 ? bm0 : m0, mn1 = mv1 ? bm1 : m1, mn2 = mv2 ? bm2 : m2, mn3 = mv3 ? bm3 : m3;
+    const float a0 = mv0 ? fast::exp2(m0 - mn0) : 1.0f;
+    const float a1 = mv1 ? fast::exp2(m1 - mn1) : 1.0f;
+    const float a2 = mv2 ? fast::exp2(m2 - mn2) : 1.0f;
+    const float a3 = mv3 ? fast::exp2(m3 - mn3) : 1.0f;
+    m0 = mn0; m1 = mn1; m2 = mn2; m3 = mn3;
+
+    if (is_row_leader && sg_col == 0) {
+      arow[r0] = a0; arow[r1] = a1; arow[r2] = a2; arow[r3] = a3;
+      if (mv0 || mv1 || mv2 || mv3) any_mv[it & 1] = 1;
+    }
+
+    float4 p00 = fast::exp2(s00 - mn0), p01 = fast::exp2(s01 - mn0);
+    float4 p10 = fast::exp2(s10 - mn1), p11 = fast::exp2(s11 - mn1);
+    float4 p20 = fast::exp2(s20 - mn2), p21 = fast::exp2(s21 - mn2);
+    float4 p30 = fast::exp2(s30 - mn3), p31 = fast::exp2(s31 - mn3);
+    *(threadgroup half4*)(Ps + r0 * BKV + c0) = half4(p00); *(threadgroup half4*)(Ps + r0 * BKV + c1) = half4(p01);
+    *(threadgroup half4*)(Ps + r1 * BKV + c0) = half4(p10); *(threadgroup half4*)(Ps + r1 * BKV + c1) = half4(p11);
+    *(threadgroup half4*)(Ps + r2 * BKV + c0) = half4(p20); *(threadgroup half4*)(Ps + r2 * BKV + c1) = half4(p21);
+    *(threadgroup half4*)(Ps + r3 * BKV + c0) = half4(p30); *(threadgroup half4*)(Ps + r3 * BKV + c1) = half4(p31);
+    float4 sp0 = p00 + p01, sp1 = p10 + p11, sp2 = p20 + p21, sp3 = p30 + p31;
+    l0 = l0 * a0 + (sp0.x + sp0.y + sp0.z + sp0.w);
+    l1 = l1 * a1 + (sp1.x + sp1.y + sp1.z + sp1.w);
+    l2 = l2 * a2 + (sp2.x + sp2.y + sp2.z + sp2.w);
+    l3 = l3 * a3 + (sp3.x + sp3.y + sp3.z + sp3.w);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (any_mv[it & 1]) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < OCAP; ++i) Oc[i] *= arow[orow[i]];
+    }
+    auto tV_s = tV_full.template slice<D, BKV>(0, kb);
+    pv.run(tP_static, tV_s, Oc);
+  }
+  for (int kb = Lk_full; kb < Lk_eff; kb += BKV, ++it) {
+    const int kr = min(BKV, Lk_eff - kb);
+    auto tK_tail = tensor(Kp + long(kb) * ksl, dextents<int, 2>{D, kr}, array<int, 2>{1, ksl});
+    qk.run(tQ, tK_tail, Sc);
+
+    const int4 cv0 = int4(c0, c0 + 1, c0 + 2, c0 + 3);
+    const int4 cv1 = int4(c1, c1 + 1, c1 + 2, c1 + 3);
+    const int lim0 = CAUSAL ? min(kr, q0 + r0 - kb + 1) : kr;
+    const int lim1 = CAUSAL ? min(kr, q0 + r1 - kb + 1) : kr;
+    const int lim2 = CAUSAL ? min(kr, q0 + r2 - kb + 1) : kr;
+    const int lim3 = CAUSAL ? min(kr, q0 + r3 - kb + 1) : kr;
+    const bool4 m00 = cv0 < lim0, m01 = cv1 < lim0;
+    const bool4 m10 = cv0 < lim1, m11 = cv1 < lim1;
+    const bool4 m20 = cv0 < lim2, m21 = cv1 < lim2;
+    const bool4 m30 = cv0 < lim3, m31 = cv1 < lim3;
+    float4 s00 = select(float4(-FLT_MAX), float4(Sc[0],  Sc[1],  Sc[2],  Sc[3])  * sl2, m00);
+    float4 s10 = select(float4(-FLT_MAX), float4(Sc[4],  Sc[5],  Sc[6],  Sc[7])  * sl2, m10);
+    float4 s01 = select(float4(-FLT_MAX), float4(Sc[8],  Sc[9],  Sc[10], Sc[11]) * sl2, m01);
+    float4 s11 = select(float4(-FLT_MAX), float4(Sc[12], Sc[13], Sc[14], Sc[15]) * sl2, m11);
+    float4 s20 = select(float4(-FLT_MAX), float4(Sc[16], Sc[17], Sc[18], Sc[19]) * sl2, m20);
+    float4 s30 = select(float4(-FLT_MAX), float4(Sc[20], Sc[21], Sc[22], Sc[23]) * sl2, m30);
+    float4 s21 = select(float4(-FLT_MAX), float4(Sc[24], Sc[25], Sc[26], Sc[27]) * sl2, m21);
+    float4 s31 = select(float4(-FLT_MAX), float4(Sc[28], Sc[29], Sc[30], Sc[31]) * sl2, m31);
+
+    float4 mx0 = max(s00, s01), mx1 = max(s10, s11), mx2 = max(s20, s21), mx3 = max(s30, s31);
+    float bm0 = max(max(mx0.x, mx0.y), max(mx0.z, mx0.w));
+    float bm1 = max(max(mx1.x, mx1.y), max(mx1.z, mx1.w));
+    float bm2 = max(max(mx2.x, mx2.y), max(mx2.z, mx2.w));
+    float bm3 = max(max(mx3.x, mx3.y), max(mx3.z, mx3.w));
+    bm0 = max(bm0, simd_shuffle_xor(bm0, ushort(1))); bm0 = max(bm0, simd_shuffle_xor(bm0, ushort(8)));
+    bm1 = max(bm1, simd_shuffle_xor(bm1, ushort(1))); bm1 = max(bm1, simd_shuffle_xor(bm1, ushort(8)));
+    bm2 = max(bm2, simd_shuffle_xor(bm2, ushort(1))); bm2 = max(bm2, simd_shuffle_xor(bm2, ushort(8)));
+    bm3 = max(bm3, simd_shuffle_xor(bm3, ushort(1))); bm3 = max(bm3, simd_shuffle_xor(bm3, ushort(8)));
+
+    if (is_row_leader) {
+      red[sg_col * BQ + r0] = bm0; red[sg_col * BQ + r1] = bm1;
+      red[sg_col * BQ + r2] = bm2; red[sg_col * BQ + r3] = bm3;
+    }
+    if (tid == 0) any_mv[(it + 1) & 1] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bm0 = max(max(red[r0], red[BQ + r0]), max(red[2*BQ + r0], red[3*BQ + r0]));
+    bm1 = max(max(red[r1], red[BQ + r1]), max(red[2*BQ + r1], red[3*BQ + r1]));
+    bm2 = max(max(red[r2], red[BQ + r2]), max(red[2*BQ + r2], red[3*BQ + r2]));
+    bm3 = max(max(red[r3], red[BQ + r3]), max(red[2*BQ + r3], red[3*BQ + r3]));
+
+    const bool mv0 = bm0 > m0 + 8.0f, mv1 = bm1 > m1 + 8.0f, mv2 = bm2 > m2 + 8.0f, mv3 = bm3 > m3 + 8.0f;
+    const float mn0 = mv0 ? bm0 : m0, mn1 = mv1 ? bm1 : m1, mn2 = mv2 ? bm2 : m2, mn3 = mv3 ? bm3 : m3;
+    const float a0 = mv0 ? fast::exp2(m0 - mn0) : 1.0f;
+    const float a1 = mv1 ? fast::exp2(m1 - mn1) : 1.0f;
+    const float a2 = mv2 ? fast::exp2(m2 - mn2) : 1.0f;
+    const float a3 = mv3 ? fast::exp2(m3 - mn3) : 1.0f;
+    m0 = mn0; m1 = mn1; m2 = mn2; m3 = mn3;
+
+    if (is_row_leader && sg_col == 0) {
+      arow[r0] = a0; arow[r1] = a1; arow[r2] = a2; arow[r3] = a3;
+      if (mv0 || mv1 || mv2 || mv3) any_mv[it & 1] = 1;
+    }
+
+    float4 p00 = select(float4(0.0f), fast::exp2(s00 - mn0), m00), p01 = select(float4(0.0f), fast::exp2(s01 - mn0), m01);
+    float4 p10 = select(float4(0.0f), fast::exp2(s10 - mn1), m10), p11 = select(float4(0.0f), fast::exp2(s11 - mn1), m11);
+    float4 p20 = select(float4(0.0f), fast::exp2(s20 - mn2), m20), p21 = select(float4(0.0f), fast::exp2(s21 - mn2), m21);
+    float4 p30 = select(float4(0.0f), fast::exp2(s30 - mn3), m30), p31 = select(float4(0.0f), fast::exp2(s31 - mn3), m31);
+    *(threadgroup half4*)(Ps + r0 * BKV + c0) = half4(p00); *(threadgroup half4*)(Ps + r0 * BKV + c1) = half4(p01);
+    *(threadgroup half4*)(Ps + r1 * BKV + c0) = half4(p10); *(threadgroup half4*)(Ps + r1 * BKV + c1) = half4(p11);
+    *(threadgroup half4*)(Ps + r2 * BKV + c0) = half4(p20); *(threadgroup half4*)(Ps + r2 * BKV + c1) = half4(p21);
+    *(threadgroup half4*)(Ps + r3 * BKV + c0) = half4(p30); *(threadgroup half4*)(Ps + r3 * BKV + c1) = half4(p31);
+    float4 sp0 = p00 + p01, sp1 = p10 + p11, sp2 = p20 + p21, sp3 = p30 + p31;
+    l0 = l0 * a0 + (sp0.x + sp0.y + sp0.z + sp0.w);
+    l1 = l1 * a1 + (sp1.x + sp1.y + sp1.z + sp1.w);
+    l2 = l2 * a2 + (sp2.x + sp2.y + sp2.z + sp2.w);
+    l3 = l3 * a3 + (sp3.x + sp3.y + sp3.z + sp3.w);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (any_mv[it & 1]) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < OCAP; ++i) Oc[i] *= arow[orow[i]];
+    }
+    auto tP_tail = tensor(Ps, dextents<int, 2>{kr, BQ}, array<int, 2>{1, BKV});
+    auto tV_tail = tensor(Vp + long(kb) * vsl, dextents<int, 2>{D, kr}, array<int, 2>{1, vsl});
+    pv.run(tP_tail, tV_tail, Oc);
+  }
+
+  l0 += simd_shuffle_xor(l0, ushort(1)); l0 += simd_shuffle_xor(l0, ushort(8));
+  l1 += simd_shuffle_xor(l1, ushort(1)); l1 += simd_shuffle_xor(l1, ushort(8));
+  l2 += simd_shuffle_xor(l2, ushort(1)); l2 += simd_shuffle_xor(l2, ushort(8));
+  l3 += simd_shuffle_xor(l3, ushort(1)); l3 += simd_shuffle_xor(l3, ushort(8));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (is_row_leader) {
+    red[sg_col * BQ + r0] = l0; red[sg_col * BQ + r1] = l1;
+    red[sg_col * BQ + r2] = l2; red[sg_col * BQ + r3] = l3;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (is_row_leader && sg_col == 0) {
+    arow[r0] = 1.0f / max(red[r0] + red[BQ + r0] + red[2*BQ + r0] + red[3*BQ + r0], 1e-30f);
+    arow[r1] = 1.0f / max(red[r1] + red[BQ + r1] + red[2*BQ + r1] + red[3*BQ + r1], 1e-30f);
+    arow[r2] = 1.0f / max(red[r2] + red[BQ + r2] + red[2*BQ + r2] + red[3*BQ + r2], 1e-30f);
+    arow[r3] = 1.0f / max(red[r3] + red[BQ + r3] + red[2*BQ + r3] + red[3*BQ + r3], 1e-30f);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device T* Op = O + (long(b) * Lq + q0) * H * D + h * D;
+  const long ostride = long(H) * D;
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
+    if (!Oc.is_valid_element(i)) continue;
+    auto idx = Oc.get_multidimensional_index(i);
+    if (idx[1] < qr) Op[long(idx[1]) * ostride + idx[0]] = T(Oc[i] * arow[idx[1]]);
+  }
+}
+
+#define ATTN_REGS64(NAME, T, CAUSAL) \
+kernel void NAME(device T* Q [[buffer(0)]], device T* K [[buffer(1)]], device T* V [[buffer(2)]], \
+                 device T* O [[buffer(3)]], constant long* P [[buffer(4)]], constant float& scale [[buffer(5)]], \
+                 uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
+  threadgroup half Ps[BQ * BKV]; \
+  threadgroup float red[SG_COL * BQ]; \
+  threadgroup float arow[BQ]; \
+  threadgroup uint any_mv[2]; \
+  threadgroup T Qs[BQ * D]; \
+  attn_regs_d64<T, CAUSAL>(Q, K, V, O, P, scale, tgid, tid, sg, lane, Ps, red, arow, any_mv, Qs); \
+}
+ATTN_REGS64(attn_bf16, bfloat, false)
+ATTN_REGS64(attn_f16, half, false)
+ATTN_REGS64(attn_bf16_causal, bfloat, true)
+ATTN_REGS64(attn_f16_causal, half, true)
 """
 
 # int8 attention, on by default (INT8_ATTENTION=off disables it), slightly lossy: S = QK^T runs as int8
@@ -906,10 +1213,10 @@ def _cap_ready(key, check):
     return _caps.kernel_ready(key, check)
 
 
-def _flash(q, k, v, scale):
+def _flash(q, k, v, scale, is_causal=False):
     """q: [B, H, Lq, D], k/v: [B, Hkv, Lk, D] (any strides, D contiguous) -> [B, Lq, H, D]."""
     D = q.shape[-1]
-    if _use_i8 and D % 32 == 0 and D & (D // 32 - 1) == 0:
+    if not is_causal and _use_i8 and D % 32 == 0 and D & (D // 32 - 1) == 0:
         # INT8 QK^T pays O(H*Lq + Hk*Lk) Hadamard+quantize setup for O(H*Lq*Lk) compute savings;
         # below the roofline harmonic-length crossover, bf16 is both faster and lossless.
         H, Lq = q.shape[1], q.shape[2]
@@ -918,15 +1225,20 @@ def _flash(q, k, v, scale):
         if H * Lq * Lk >= thresh * (H * Lq + Hk * Lk):
             if _cap_ready(f"attention_i8_d{D}", lambda: _verify_i8(D)):
                 return _flash_i8(q, k, v, scale)
+    if is_causal:
+        return _flash_bf16(q, k, v, scale, is_causal=True)
     return _flash_bf16(q, k, v, scale)
 
 
-def _flash_bf16(q, k, v, scale):
+def _flash_bf16(q, k, v, scale, is_causal=False):
     B, H, Lq, D = q.shape
     Hk, Lk = k.shape[1], k.shape[2]
+    if D in (64, 128) and q.storage_offset() % 4 != 0:
+        q = q.contiguous()
     o = torch.empty(B, Lq, H, D, device=q.device, dtype=q.dtype)
     P = [Lq, Lk, H, H // Hk, *q.stride()[:3], *k.stride()[:3], *v.stride()[:3]]
-    getattr(_libs[D], "attn_" + _SUFFIX[q.dtype])(
+    kname = f"attn_{_SUFFIX[q.dtype]}{'_causal' if is_causal else ''}"
+    getattr(_libs[D], kname)(
         q, k, v, o, P, float(scale), threads=(-(-Lq // 32) * H * 128, 1, B), group_size=(128, 1, 1))
     return o
 
@@ -936,8 +1248,14 @@ def _flash_i8(q, k, v, scale):
     B, H, Lq, D = q.shape
     Hk, Lk = k.shape[1], k.shape[2]
     lib, sfx, dev = _libs_i8[D], _SUFFIX[q.dtype], q.device
+    if D == 128:
+        if q.storage_offset() % 4 != 0:
+            q = q.contiguous()
+        if k.storage_offset() % 4 != 0:
+            k = k.contiguous()
     k_strides = k.stride()[:3]
     if (D == 128 and Lk >= 256 and hasattr(lib, "k_mean_p1_" + sfx)
+            and k.storage_offset() % 4 == 0
             and (k_strides[0] | k_strides[1] | k_strides[2]) & 3 == 0):
         chunks = min(16, max(1, Lk // 256))
         part = torch.empty(B * Hk, chunks, 128, device=dev, dtype=torch.float32)
@@ -1000,14 +1318,18 @@ def _verify_i8(D):
 
 def _check_bf16_numerics(D):
     g = torch.Generator().manual_seed(0)
-    # 2 kv heads for 4 q heads, ragged and full lengths: covers GQA, Lk < BKV, Lq < BQ, and full tiles
-    cases = ((70, 150), (1, 33), (128, 256)) if D == 128 else ((70, 150),)
-    for Lq, Lk in cases:
+    # 2 kv heads for 4 q heads, ragged and full lengths: covers GQA, Lk < BKV, Lq < BQ, full tiles, and causal
+    cases = ((70, 150, False), (1, 33, False), (128, 256, False), (160, 160, True), (70, 150, True)) if D in (64, 128) else ((70, 150, False), (70, 70, True))
+    for Lq, Lk, causal in cases:
         q = torch.randn(1, 4, Lq, D, generator=g).to(torch.bfloat16)
         k, v = (torch.randn(1, 2, Lk, D, generator=g).to(torch.bfloat16) for _ in range(2))
-        out = _flash_bf16(q.to("mps"), k.to("mps"), v.to("mps"), D ** -0.5).cpu().float().transpose(1, 2)
+        out = _flash_bf16(q.to("mps"), k.to("mps"), v.to("mps"), D ** -0.5, is_causal=causal).cpu().float().transpose(1, 2)
         kr, vr = k.float().repeat_interleave(2, 1), v.float().repeat_interleave(2, 1)
-        ref = torch.softmax(q.float() @ kr.transpose(-1, -2) * D ** -0.5, -1) @ vr
+        scores = q.float() @ kr.transpose(-1, -2) * (D ** -0.5)
+        if causal:
+            mask = torch.ones(Lq, Lk, dtype=torch.bool).tril()
+            scores = scores.masked_fill(~mask, float("-inf"))
+        ref = torch.softmax(scores, -1) @ vr
         err = ((out - ref).norm() / ref.norm()).item()
         if not err < 0.01:
             return err
@@ -1015,15 +1337,16 @@ def _check_bf16_numerics(D):
 
 
 def _verify(D):
-    if D == 128:
+    reg_src = _MSL_REGS_D128 if D == 128 else (_MSL_REGS_D64 if D == 64 else None)
+    if reg_src is not None:
         try:
-            _libs[D] = torch.mps.compile_shader(_MSL_REGS_D128)
+            _libs[D] = torch.mps.compile_shader(reg_src)
             err = _check_bf16_numerics(D)
             if err == 0.0:
                 return True
-            print(f"{TAG} head_dim 128 regS self-check mismatch (rel err {err:.3g}); falling back to generic shader.")
+            print(f"{TAG} head_dim {D} regS self-check mismatch (rel err {err:.3g}); falling back to generic shader.")
         except Exception as e:
-            print(f"{TAG} head_dim 128 regS shader did not compile; falling back to generic shader: {e!r}")
+            print(f"{TAG} head_dim {D} regS shader did not compile; falling back to generic shader: {e!r}")
     try:
         _libs[D] = torch.mps.compile_shader(_MSL.replace("@D@", str(D)))
     except Exception as e:
@@ -1042,14 +1365,20 @@ def _make_attention(orig):
     @wrap_attn
     def attention_mps(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False,
                       skip_output_reshape=False, **kwargs):
-        if mask is None and q.device.type == "mps":
+        if mask is None and attn_precision != torch.float32 and q.device.type == "mps":
             if skip_reshape:
                 qh, kh, vh = q, k, v
-            else:
+            elif heads > 0 and q.shape[-1] % heads == 0:
                 dh = q.shape[-1] // heads
-                qh, kh, vh = (t.unflatten(-1, (-1, dh)).transpose(1, 2) for t in (q, k, v))
-            if _eligible(qh, kh, vh):
-                out = _flash(qh, kh, vh, kwargs.get("scale", qh.shape[-1] ** -0.5))
+                if dh > 0 and k.shape[-1] % dh == 0 and v.shape[-1] % dh == 0:
+                    qh, kh, vh = (t.unflatten(-1, (-1, dh)).transpose(1, 2) for t in (q, k, v))
+                else:
+                    qh = kh = vh = None
+            else:
+                qh = kh = vh = None
+            if qh is not None and _eligible(qh, kh, vh):
+                scale = kwargs.get("scale")
+                out = _flash(qh, kh, vh, qh.shape[-1] ** -0.5 if scale is None else scale)
                 if skip_output_reshape:
                     return out.transpose(1, 2)
                 return out.view(out.shape[0], out.shape[1], -1)
@@ -1062,7 +1391,9 @@ def _make_attention(orig):
 def _eligible(q, k, v):
     """Shapes/dtypes the kernel takes: [B, H, L, D] with D contiguous, GQA by head ratio."""
     D = q.shape[-1]
-    return (q.device.type == "mps" and q.dim() == 4 and k.dim() == 4 and v.dim() == 4
+    return (q.device.type == "mps" and k.device == q.device and v.device == q.device
+            and q.dim() == 4 and k.dim() == 4 and v.dim() == 4
+            and q.numel() > 0 and k.numel() > 0 and v.numel() > 0
             and q.dtype in _SUFFIX and k.dtype == q.dtype and v.dtype == q.dtype
             and D % 16 == 0 and 16 <= D <= 256 and k.shape[-1] == D and v.shape[-1] == D
             and q.stride(-1) == 1 and k.stride(-1) == 1 and v.stride(-1) == 1
@@ -1072,13 +1403,14 @@ def _eligible(q, k, v):
 
 
 def _make_sdpa(orig):
-    """F.scaled_dot_product_attention on MPS: unmasked non-causal calls go to the kernel.
+    """F.scaled_dot_product_attention on MPS: unmasked (causal or non-causal) calls go to the kernel.
     This is the seam ComfyUI's "pytorch attention" (attention_pytorch, ModelAttentionBackend)
     and custom nodes reach, which the optimized_attention rebinding above never sees."""
     def sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False, **kwargs):
-        if (attn_mask is None and not dropout_p and not is_causal and not kwargs
+        if (attn_mask is None and not dropout_p and not kwargs
                 and (enable_gqa or query.shape[1] == key.shape[1]) and _eligible(query, key, value)):
-            out = _flash(query, key, value, scale if scale is not None else query.shape[-1] ** -0.5)
+            out = _flash(query, key, value, scale if scale is not None else query.shape[-1] ** -0.5,
+                         is_causal=bool(is_causal))
             return out.transpose(1, 2)
         return orig(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal,
                     scale=scale, enable_gqa=enable_gqa, **kwargs)

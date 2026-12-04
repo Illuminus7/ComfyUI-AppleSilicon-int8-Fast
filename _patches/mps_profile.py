@@ -25,6 +25,8 @@ _gguf_wrapped = False
 # id() of every original RoPE function already replaced in all its occurrences.
 # Never latched globally: RoPE is multi-target and model modules can load late.
 _rope_wrapped_ids: set = set()
+_last_modules_len = -1
+_internal_wrapped = False
 
 # module-level rotary-embedding function names, canonical and known aliases
 _ROPE_FN_NAMES = frozenset({
@@ -99,6 +101,7 @@ def _maybe_dump():
 
 def _timed(name, orig):
     def wrapper(*args, **kwargs):
+        global _last_modules_len
         if not _is_mps(args):
             return orig(*args, **kwargs)
         torch.mps.synchronize()
@@ -106,12 +109,58 @@ def _timed(name, orig):
         out = orig(*args, **kwargs)
         torch.mps.synchronize()
         _record(name, time.perf_counter() - t0)
-        _try_wrap_gguf()
-        _try_wrap_rope()
+        nmods = len(sys.modules)
+        if nmods != _last_modules_len:
+            _last_modules_len = nmods
+            _try_wrap_gguf()
+            _try_wrap_rope()
         _maybe_dump()
         return out
     wrapper._asfp8_timed = True
     return wrapper
+
+
+def _timed_internal(name, orig):
+    """Wrap one of this pack's own fused kernels; inert whenever `_installed` is False."""
+    def wrapper(*args, **kwargs):
+        if not _installed or not _is_mps(args):
+            return orig(*args, **kwargs)
+        torch.mps.synchronize()
+        t0 = time.perf_counter()
+        out = orig(*args, **kwargs)
+        torch.mps.synchronize()
+        _record(name, time.perf_counter() - t0)
+        _maybe_dump()
+        return out
+    wrapper._asfp8_timed = True
+    return wrapper
+
+
+def _wrap_pack_seams():
+    """Instrument this pack's own hot Metal seams so they don't disappear into <unwrapped>."""
+    global _internal_wrapped
+    if _internal_wrapped:
+        return
+    _internal_wrapped = True
+    targets = (
+        ("int8_linear_kernel_mps", "_int8_matmul", "int8_gemm"),
+        ("int8_linear_kernel_mps", "_quantize_activation", "int8_rotq"),
+        ("int8_linear_kernel_mps", "_fused_act_rotq", "int8_actq"),
+        ("attention_mps", "_flash", "flash_attn"),
+        ("sol_attn_mps", "_sol_attn_mps", "sol_attn"),
+        ("na3d_mps", "_launch", "na3d"),
+        ("fused_norm_mps", "fused_rmsnorm_modulate", "fused_norm"),
+        ("rope_fast_mps", "_launch_strided", "rope_fast"),
+        ("rope_fast_mps", "_launch_qk", "rope_fast"),
+    )
+    pkg = __package__
+    for mod_name, attr, bucket in targets:
+        mod = sys.modules.get(f"{pkg}.{mod_name}")
+        if mod is None:
+            continue
+        fn = getattr(mod, attr, None)
+        if callable(fn) and not getattr(fn, "_asfp8_timed", False):
+            setattr(mod, attr, _timed_internal(bucket, fn))
 
 
 def _try_wrap_gguf():
@@ -229,8 +278,12 @@ def install():
     F.gelu = _timed("activation", F.gelu)
     F.glu  = _timed("activation", F.glu)
 
-    # the model may already be partially imported; _timed rescans for late imports
+    # the model may already be partially imported; _timed rescans only when sys.modules grows
+    global _last_modules_len
+    _last_modules_len = len(sys.modules)
+    _try_wrap_gguf()
     _try_wrap_rope()
+    _wrap_pack_seams()
 
     _t_start = time.perf_counter()
     _t_last_dump = _t_start
@@ -238,4 +291,5 @@ def install():
     print(f"{TAG} GPU-time profiler active (synchronized; run is slower). "
           f"Seams: attn / linear / conv2d / conv3d / layernorm / rmsnorm / "
           f"matmul / bmm / activation (silu+gelu+glu) / rotary (lazy, identity-scan) / "
-          f"gguf_dequant (lazy). Breakdown every {_interval:.0f}s.")
+          f"gguf_dequant (lazy) / int8_gemm / int8_rotq / flash_attn / sol_attn / na3d / fused_norm / rope_fast. "
+          f"Breakdown every {_interval:.0f}s.")

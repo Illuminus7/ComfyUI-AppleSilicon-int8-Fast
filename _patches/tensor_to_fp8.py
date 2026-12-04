@@ -75,12 +75,17 @@ def install():
         return
 
     _orig_to = torch.Tensor.to
+    _DIRECT_LUT = (torch.float16, torch.bfloat16, torch.float32)
 
     def _patched_to(self, *args, **kwargs):
         self_fp8 = self.dtype in _FP8_SET
 
-        if not self_fp8 and not _target_has_fp8(args, kwargs):
-            return _orig_to(self, *args, **kwargs)
+        if not self_fp8:
+            # Fast path for the common single-dtype non-FP8 .to(dtype) call
+            if not kwargs and len(args) == 1 and isinstance(args[0], torch.dtype) and args[0] not in _FP8_SET:
+                return _orig_to(self, *args)
+            if not _target_has_fp8(args, kwargs):
+                return _orig_to(self, *args, **kwargs)
 
         target_dtype, target_device = _scan_target(args, kwargs, self.dtype)
 
@@ -95,14 +100,21 @@ def install():
         target_fp8 = target_dtype in _FP8_SET
 
         if self_fp8 and not target_fp8:
-            # fp8 -> float: LUT decode on the source device, then move
-            out = decode_fp8(self).to(target_dtype)
+            # CPU casts FP8 natively without needing an 8x int64 LUT index tensor
+            if self.device.type == "cpu":
+                out = _orig_to(self, dtype=target_dtype)
+                return _orig_to(out, device=dev) if dev.type != "cpu" else out
+            # Direct target_dtype LUT avoids allocating a 2x fp32 intermediate on MPS
+            if target_dtype in _DIRECT_LUT:
+                out = decode_fp8(self, target_dtype)
+            else:
+                out = decode_fp8(self).to(target_dtype)
             if out.device != dev:
                 out = _orig_to(out, device=dev)
             return out
 
-        if target_fp8 and not self_fp8:
-            # float -> fp8: cast on CPU, then move the storage
+        if target_fp8 and (not self_fp8 or self.dtype != target_dtype):
+            # float/other-fp8 -> fp8: cast on CPU, then move the storage
             src = self.detach()
             if src.device.type != "cpu":
                 src = _orig_to(src, device="cpu")
@@ -111,7 +123,7 @@ def install():
                 q = _orig_to(q, device=dev)
             return q
 
-        # both fp8 (a storage move) or neither: the original handles it
+        # same fp8 dtype (a storage move) or neither: the original handles it
         return _orig_to(self, *args, **kwargs)
 
     torch.Tensor.to = _patched_to
@@ -121,7 +133,8 @@ def install():
         # a TypeError instead of reaching .to(), whose second positional is non_blocking
         def _patched(self, **kwargs):
             if self.dtype in _FP8_SET and self.device.type == "mps":
-                return decode_fp8(self).to(dtype, **kwargs)
+                out = decode_fp8(self, dtype)
+                return out.to(dtype, **kwargs) if kwargs else out
             return orig(self, **kwargs)
         return _patched
 

@@ -19,10 +19,11 @@ _MSL = r"""
 #include <metal_stdlib>
 using namespace metal;
 
-constant constexpr uint TG    = 128;
-constant constexpr uint NSIMD = TG / 32;
+constant constexpr uint TG     = 128;
+constant constexpr uint NSIMD  = TG / 32;
 constant constexpr uint TG4    = 256;
 constant constexpr uint NSIMD4 = TG4 / 32;
+constant constexpr uint SG_PER_TG = 8;
 
 kernel void fused_rmsnorm_modulate(
     device const @T@*   x        [[buffer(0)]],
@@ -75,6 +76,113 @@ kernel void fused_rmsnorm_modulate(
         if (hasH) y += float(shift[hbase + d]);
         if (hasR) y += float(residual[base + d]);
         out[base + d] = @T@(y);
+    }
+}
+
+// 1 simdgroup per row (8 rows per 256-thread TG), zero barriers, 1 DRAM read of x:
+// eliminates 87.5-93.75% idle threads on per-head Q/K norms (D <= 128, D % 4 == 0).
+kernel void fused_rmsnorm_modulate_sg(
+    device const @T@*   x        [[buffer(0)]],
+    device const @T@*   weight   [[buffer(1)]],
+    device const @T@*   scale    [[buffer(2)]],
+    device const @T@*   shift    [[buffer(3)]],
+    device const @T@*   residual [[buffer(4)]],
+    device       @T@*   out      [[buffer(5)]],
+    constant long*      meta     [[buffer(6)]],
+    constant float&     eps      [[buffer(7)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint  sgid  [[simdgroup_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]])
+{
+    const int   D     = int(meta[0]);
+    const int   rpgS  = int(meta[1]);
+    const int   rpgH  = int(meta[2]);
+    const int   flags = int(meta[3]);
+    const uint  ny    = uint(meta[4]);
+    const uint  rows  = uint(meta[5]);
+
+    const uint row = (tgpig.z * ny + tgpig.y) * SG_PER_TG + sgid;
+    if (row >= rows) return;
+    const ulong base = ulong(row) * ulong(D);
+    const uint  d    = lane * 4u;
+    const bool  inb  = d < uint(D);
+
+    float4 xv = inb ? float4(*(device const vec<@T@, 4>*)(x + base + d)) : float4(0.0f);
+    const float total = simd_sum(dot(xv, xv));
+    const float inv   = rsqrt(total / float(D) + eps);
+    if (!inb) return;
+
+    const bool  hasS  = (flags & 1) != 0;
+    const bool  hasH  = (flags & 2) != 0;
+    const bool  hasR  = (flags & 4) != 0;
+    const bool  hasW  = (flags & 8) != 0;
+    const ulong sbase = hasS ? ulong(row / uint(rpgS)) * ulong(D) : 0ul;
+    const ulong hbase = hasH ? ulong(row / uint(rpgH)) * ulong(D) : 0ul;
+
+    float4 y = xv * inv;
+    if (hasW) y *= float4(*(device const vec<@T@, 4>*)(weight + d));
+    if (hasS) y *= (1.0f + float4(*(device const vec<@T@, 4>*)(scale + sbase + d)));
+    if (hasH) y += float4(*(device const vec<@T@, 4>*)(shift + hbase + d));
+    if (hasR) y += float4(*(device const vec<@T@, 4>*)(residual + base + d));
+    *(device vec<@T@, 4>*)(out + base + d) = vec<@T@, 4>(y);
+}
+
+// Register-buffered single-read vec4 kernel for 128 < D <= 4096 (D % 4 == 0).
+kernel void fused_rmsnorm_modulate_vec4_reg(
+    device const @T@*   x        [[buffer(0)]],
+    device const @T@*   weight   [[buffer(1)]],
+    device const @T@*   scale    [[buffer(2)]],
+    device const @T@*   shift    [[buffer(3)]],
+    device const @T@*   residual [[buffer(4)]],
+    device       @T@*   out      [[buffer(5)]],
+    constant long*      meta     [[buffer(6)]],
+    constant float&     eps      [[buffer(7)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint  lid   [[thread_index_in_threadgroup]],
+    uint  sgid  [[simdgroup_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]])
+{
+    const int   D     = int(meta[0]);
+    const int   rpgS  = int(meta[1]);
+    const int   rpgH  = int(meta[2]);
+    const int   flags = int(meta[3]);
+    const uint  ny    = uint(meta[4]);
+    const uint  rows  = uint(meta[5]);
+
+    const uint  row  = tgpig.z * ny + tgpig.y;
+    if (row >= rows) return;
+    const ulong base = ulong(row) * ulong(D);
+
+    float4 buf[4];
+    float local = 0.0f;
+    int k = 0;
+    for (uint d = lid * 4u; d < uint(D); d += TG4 * 4u, ++k) {
+        float4 xv = float4(*(device const vec<@T@, 4>*)(x + base + d));
+        buf[k] = xv;
+        local += dot(xv, xv);
+    }
+    float warp = simd_sum(local);
+    threadgroup float part[NSIMD4];
+    if (lane == 0) part[sgid] = warp;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total = simd_sum((lane < NSIMD4) ? part[lane] : 0.0f);
+    const float inv = rsqrt(total / float(D) + eps);
+
+    const bool  hasS  = (flags & 1) != 0;
+    const bool  hasH  = (flags & 2) != 0;
+    const bool  hasR  = (flags & 4) != 0;
+    const bool  hasW  = (flags & 8) != 0;
+    const ulong sbase = hasS ? ulong(row / uint(rpgS)) * ulong(D) : 0ul;
+    const ulong hbase = hasH ? ulong(row / uint(rpgH)) * ulong(D) : 0ul;
+
+    k = 0;
+    for (uint d = lid * 4u; d < uint(D); d += TG4 * 4u, ++k) {
+        float4 y = buf[k] * inv;
+        if (hasW) y *= float4(*(device const vec<@T@, 4>*)(weight + d));
+        if (hasS) y *= (1.0f + float4(*(device const vec<@T@, 4>*)(scale + sbase + d)));
+        if (hasH) y += float4(*(device const vec<@T@, 4>*)(shift + hbase + d));
+        if (hasR) y += float4(*(device const vec<@T@, 4>*)(residual + base + d));
+        *(device vec<@T@, 4>*)(out + base + d) = vec<@T@, 4>(y);
     }
 }
 
@@ -136,9 +244,9 @@ kernel void fused_rmsnorm_modulate_vec4(
 _MSL_T = {torch.float16: "half", torch.bfloat16: "bfloat", torch.float32: "float"}
 _TG = 128
 _TG4 = 256
+_SG_PER_TG = 8
 _NY = 32768                      # threadgroups along grid.y per z-slab (z-tiling)
 _libs: dict[str, object] = {}
-_dummy_cache: dict[tuple, torch.Tensor] = {}
 _warned = False
 _last_backend = "fallback"       # "kernel" | "fallback"; set before every return (test/bench spy)
 
@@ -167,7 +275,8 @@ def _reference(x, weight, eps, scale, shift, residual):
     xf = x.float()
     D = xf.shape[-1]
     rows = xf.numel() // D
-    out = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    e = float(torch.finfo(x.dtype).eps if eps is None else eps)
+    out = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + e)
     if weight is not None:
         out = out * weight.float()
     if scale is not None:
@@ -213,20 +322,16 @@ def fused_rmsnorm_modulate(x, weight, eps=1e-6, scale=None, shift=None, residual
         D = x.shape[-1]
         xc = x.contiguous()
         rows = xc.numel() // D
-        dkey = (x.dtype, str(x.device))
-        dummy = _dummy_cache.get(dkey)
-        if dummy is None:
-            dummy = torch.empty(1, dtype=x.dtype, device=x.device)
-            _dummy_cache[dkey] = dummy
 
+        # Unused buffers bind xc (never dereferenced when the corresponding flag bit is 0).
         flags = 0
-        wbuf = dummy
+        wbuf = xc
         if weight is not None:
             if not _ok_optional(weight, x, numel=D):
                 return _fallback(x, weight, eps, scale, shift, residual)
             wbuf = weight.contiguous()
             flags |= 8
-        sbuf, rpgS = dummy, 1
+        sbuf, rpgS = xc, 1
         if scale is not None:
             if scale.device != x.device or scale.dtype != x.dtype:
                 return _fallback(x, weight, eps, scale, shift, residual)
@@ -235,7 +340,7 @@ def fused_rmsnorm_modulate(x, weight, eps=1e-6, scale=None, shift=None, residual
                 return _fallback(x, weight, eps, scale, shift, residual)
             sbuf, rpgS = grp[0], grp[1]
             flags |= 1
-        hbuf, rpgH = dummy, 1
+        hbuf, rpgH = xc, 1
         if shift is not None:
             if shift.device != x.device or shift.dtype != x.dtype:
                 return _fallback(x, weight, eps, scale, shift, residual)
@@ -244,30 +349,53 @@ def fused_rmsnorm_modulate(x, weight, eps=1e-6, scale=None, shift=None, residual
                 return _fallback(x, weight, eps, scale, shift, residual)
             hbuf, rpgH = grp[0], grp[1]
             flags |= 2
-        rbuf = dummy
+        rbuf = xc
         if residual is not None:
             if not _ok_optional(residual, x, exact_shape=x.shape):
                 return _fallback(x, weight, eps, scale, shift, residual)
             rbuf = residual.contiguous()
             flags |= 4
 
-        ny = min(rows, _NY)
-        nz = (rows + ny - 1) // ny
         out = torch.empty_like(xc)
-        # bound by value (setBytes), so no per-shape device buffer to allocate or cache
-        meta = [int(D), int(rpgS), int(rpgH), int(flags), int(ny), int(rows)]
-        epsb = float(eps)
+        epsb = float(torch.finfo(x.dtype).eps if eps is None else eps)
         lib = _get_lib(x.dtype)
-        if D % 4 == 0:
-            lib.fused_rmsnorm_modulate_vec4(
+        aligned4 = (
+            D % 4 == 0
+            and xc.storage_offset() % 4 == 0
+            and out.storage_offset() % 4 == 0
+            and wbuf.storage_offset() % 4 == 0
+            and sbuf.storage_offset() % 4 == 0
+            and hbuf.storage_offset() % 4 == 0
+            and rbuf.storage_offset() % 4 == 0
+        )
+        if aligned4 and D <= 128:
+            ntg = (rows + _SG_PER_TG - 1) // _SG_PER_TG
+            ny = min(ntg, _NY)
+            nz = (ntg + ny - 1) // ny
+            meta = [int(D), int(rpgS), int(rpgH), int(flags), int(ny), int(rows)]
+            lib.fused_rmsnorm_modulate_sg(
                 xc, wbuf, sbuf, hbuf, rbuf, out, meta, epsb,
                 threads=(_TG4, ny, nz), group_size=(_TG4, 1, 1),
             )
         else:
-            lib.fused_rmsnorm_modulate(
-                xc, wbuf, sbuf, hbuf, rbuf, out, meta, epsb,
-                threads=(_TG, ny, nz), group_size=(_TG, 1, 1),
-            )
+            ny = min(rows, _NY)
+            nz = (rows + ny - 1) // ny
+            meta = [int(D), int(rpgS), int(rpgH), int(flags), int(ny), int(rows)]
+            if aligned4 and D <= 4096:
+                lib.fused_rmsnorm_modulate_vec4_reg(
+                    xc, wbuf, sbuf, hbuf, rbuf, out, meta, epsb,
+                    threads=(_TG4, ny, nz), group_size=(_TG4, 1, 1),
+                )
+            elif aligned4:
+                lib.fused_rmsnorm_modulate_vec4(
+                    xc, wbuf, sbuf, hbuf, rbuf, out, meta, epsb,
+                    threads=(_TG4, ny, nz), group_size=(_TG4, 1, 1),
+                )
+            else:
+                lib.fused_rmsnorm_modulate(
+                    xc, wbuf, sbuf, hbuf, rbuf, out, meta, epsb,
+                    threads=(_TG, ny, nz), group_size=(_TG, 1, 1),
+                )
         _last_backend = "kernel"
         return out.view_as(x)
     except Exception as e:  # never fatal
@@ -327,8 +455,26 @@ def install():
     torch.nn.functional.rms_norm = _rms_norm
     try:
         import comfy_kitchen
-        _orig_rms_adaln = comfy_kitchen.rms_adaln
-        comfy_kitchen.rms_adaln = _rms_adaln
+        from ._common import rebind_everywhere
+        orig_pub = getattr(comfy_kitchen, "rms_adaln", None)
+        orig_eager = None
+        try:
+            import comfy_kitchen.backends.eager as ck_eager
+            orig_eager = getattr(ck_eager, "rms_adaln", None)
+        except Exception:
+            ck_eager = None
+        _orig_rms_adaln = orig_eager or orig_pub
+        if _orig_rms_adaln is not None:
+            if orig_pub is not None:
+                comfy_kitchen.rms_adaln = _rms_adaln
+                rebind_everywhere(orig_pub, _rms_adaln)
+            if ck_eager is not None and orig_eager is not None:
+                ck_eager.rms_adaln = _rms_adaln
+                try:
+                    import comfy_kitchen.backends.eager.adaln as ck_adaln
+                    ck_adaln.rms_adaln = _rms_adaln
+                except Exception:
+                    pass
     except ImportError:
         pass
     _installed = True

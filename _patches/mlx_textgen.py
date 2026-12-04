@@ -18,20 +18,29 @@ TAG = "[AppleSilicon-int8-Fast/mlx_textgen]"
 
 _orig = None
 _installed = False
+_enabled_backends = ()
 
 _logged_miss = False
 
 
 def _backend_for(key, sub):
     """Identify the MLX backend for a sub-clip by `_modules` key, transformer class name
-    or type attribute. Gemma3 keeps model_type on the config class, not the instance."""
+    or type attribute. Gemma3 keeps model_type on the config class, not the instance.
+
+    Only exact-size matches route to MLX so larger/different encoders (e.g. Qwen3-VL 8B/32B
+    or Gemma3 4B/27B) are never silently redirected to the 4B / 12B MLX builds."""
     tr = getattr(sub, "transformer", None)
     cls = type(tr).__name__ if tr is not None else ""
     mt = getattr(tr, "model_type", None)
     tt = getattr(tr, "transformer_type", None)
-    if key == "qwen3vl_4b" or mt == "qwen3vl_4b" or "Qwen3VL" in cls:
+    if key == "qwen3vl_4b" or mt == "qwen3vl_4b":
         return _mlx_qwen3vl
-    if key == "gemma3_12b" or tt == "gemma3" or cls.startswith("Gemma3"):
+    if mt is None and "Qwen3VL" in cls and ("4b" in key.lower() or "4b" in cls.lower()):
+        return _mlx_qwen3vl
+    if key == "gemma3_12b" or (tt == "gemma3" and mt in (None, "gemma3_12b")
+                               and ("12b" in key.lower() or not any(s in key.lower() for s in ("2b", "4b", "9b", "27b")))):
+        return _mlx_gemma3
+    if mt is None and cls.startswith("Gemma3") and "12b" in (key + cls).lower():
         return _mlx_gemma3
     return None
 
@@ -83,6 +92,8 @@ def _route(cond_stage_model, sd1_tokenizer):
         backend = _backend_for(key, sub)
         if backend is None:
             continue
+        if _enabled_backends and backend not in _enabled_backends:
+            continue
         sub_tok = getattr(sd1_tokenizer, key, None)
         tok = getattr(sub_tok, "tokenizer", None)
         if tok is not None:
@@ -100,10 +111,14 @@ def _decode_ids(tok, ids):
 
 
 def _encode_text(tok, text):
-    """text -> ids. HF tokenizers have .encode(); comfy's SPieceTokenizer is called."""
+    """text -> ids. HF tokenizers have .encode(); comfy's SPieceTokenizer is called.
+    Suppress special tokens (e.g. BOS) so generated completion ids don't get an extra prefix."""
     enc = getattr(tok, "encode", None)
     if callable(enc):
-        return list(enc(text))
+        try:
+            return list(enc(text, add_special_tokens=False))
+        except TypeError:
+            return list(enc(text))
     return list(tok(text)["input_ids"])
 
 
@@ -201,14 +216,15 @@ def _hook_memory_management():
 
 
 def install():
-    global _orig, _installed
+    global _orig, _installed, _enabled_backends
     if _installed:
         return
     if sys.platform != "darwin":
         return
     if not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
         return
-    if not (_mlx_qwen3vl.available() or _mlx_gemma3.available()):
+    enabled = tuple(b for b in (_mlx_qwen3vl, _mlx_gemma3) if b.available())
+    if not enabled:
         return
     try:
         import comfy.sd as sd
@@ -217,14 +233,15 @@ def install():
     if not hasattr(sd, "CLIP") or not hasattr(sd.CLIP, "generate"):
         return
 
+    _enabled_backends = enabled
     _orig = sd.CLIP.generate
     sd.CLIP.generate = _clip_generate
     _hook_memory_management()
     _installed = True
     routes = []
-    if _mlx_qwen3vl.available():
+    if _mlx_qwen3vl in enabled:
         routes.append(f"qwen3vl_4b -> {_mlx_qwen3vl.repo_id()}")
-    if _mlx_gemma3.available():
+    if _mlx_gemma3 in enabled:
         routes.append(f"gemma3_12b -> {_mlx_gemma3.repo_id()}")
     print(f"{TAG} TextGenerate routed through MLX on Apple Silicon ({'; '.join(routes)}); "
           "these are separate 4-bit models fetched from Hugging Face on first use "

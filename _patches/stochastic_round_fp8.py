@@ -6,7 +6,7 @@ a bit-exact CPU round-trip for the session if this stack can't run the op native
 
 import torch
 
-from ._common import FP8_DTYPES
+from ._common import FP8_DTYPES, as_uint8_view
 
 TAG = "[AppleSilicon-int8-Fast/stochastic_round]"
 
@@ -73,6 +73,8 @@ def install():
         return
 
     _original = float_mod.stochastic_rounding
+    from . import _upstream
+    _upstream.matches("comfy.float:stochastic_rounding", _original, TAG)
 
     def _mps_safe_stochastic_rounding(value, dtype, seed=0):
         return _requant(_original, value, dtype, seed)
@@ -84,7 +86,10 @@ def install():
     if _orig_to_blocked is not None:
         def _mps_safe_to_blocked(input_matrix, *args, **kwargs):
             if input_matrix.device.type == "mps" and input_matrix.dtype in FP8_DTYPES:
-                return _orig_to_blocked(input_matrix.cpu(), *args, **kwargs).to(input_matrix.device)
+                try:
+                    return _orig_to_blocked(as_uint8_view(input_matrix), *args, **kwargs).view(input_matrix.dtype)
+                except Exception:
+                    return _orig_to_blocked(input_matrix.cpu(), *args, **kwargs).to(input_matrix.device)
             return _orig_to_blocked(input_matrix, *args, **kwargs)
 
         float_mod.to_blocked = _mps_safe_to_blocked

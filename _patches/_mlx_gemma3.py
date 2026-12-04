@@ -51,12 +51,19 @@ def generate_text(prompt_text, *, max_tokens, do_sample, temperature, top_k,
         sampler = make_sampler(temp=0.0)  # greedy
 
     kwargs = {"max_tokens": int(max_tokens), "sampler": sampler, "verbose": False}
-    # in mlx_lm this is a logits processor, not a sampler arg
+    # in mlx_lm penalties are logits processors, not sampler args
     try:
+        import inspect
         from mlx_lm.sample_utils import make_logits_processors
+        lp_kw = {}
         if repetition_penalty and float(repetition_penalty) != 1.0:
-            kwargs["logits_processors"] = make_logits_processors(
-                repetition_penalty=float(repetition_penalty))
+            lp_kw["repetition_penalty"] = float(repetition_penalty)
+        if presence_penalty and float(presence_penalty) != 0.0:
+            sig = inspect.signature(make_logits_processors)
+            if "presence_penalty" in sig.parameters:
+                lp_kw["presence_penalty"] = float(presence_penalty)
+        if lp_kw:
+            kwargs["logits_processors"] = make_logits_processors(**lp_kw)
     except Exception:
         pass
 

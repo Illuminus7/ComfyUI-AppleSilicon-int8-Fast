@@ -30,6 +30,7 @@ using namespace mpp::tensor_ops;
 
 constant constexpr int BQ = 32, BKV = 64, NSG = 4, D = 128, BLOCK = 64;
 constant constexpr int TPR = NSG * 32 / BQ, CPT = BKV / TPR;
+constant constexpr int OCAP = BQ * D / (NSG * 32);
 
 // P = {T, H, n, q strides (b, t, h), k strides, v strides}; q/k/v [B, T, H, 128]
 // per (b, h, 64-block): centroid (mean q), kc (mean k), vc (sum v), fp32 [B*H, n, D]
@@ -40,10 +41,13 @@ inline void pool(const device T* Q, const device T* K, const device T* V, device
   const int j = g % n, h = (g / n) % H, b = g / (n * H);
   const int r0 = j * BLOCK, r1 = min(Tn, r0 + BLOCK);
   float4 sq = 0.0f, sk = 0.0f, sv = 0.0f;
+  const long qb = long(b) * P[3] + long(h) * P[5] + lane * 4;
+  const long kb = long(b) * P[6] + long(h) * P[8] + lane * 4;
+  const long vb = long(b) * P[9] + long(h) * P[11] + lane * 4;
   for (int r = r0; r < r1; ++r) {
-    sq += float4(*(const device vec<T, 4>*)(Q + b * P[3] + r * P[4] + h * P[5] + lane * 4));
-    sk += float4(*(const device vec<T, 4>*)(K + b * P[6] + r * P[7] + h * P[8] + lane * 4));
-    sv += float4(*(const device vec<T, 4>*)(V + b * P[9] + r * P[10] + h * P[11] + lane * 4));
+    sq += float4(*(const device vec<T, 4>*)(Q + qb + long(r) * P[4]));
+    sk += float4(*(const device vec<T, 4>*)(K + kb + long(r) * P[7]));
+    sv += float4(*(const device vec<T, 4>*)(V + vb + long(r) * P[10]));
   }
   const ulong o = (ulong(b * H + h) * n + j) * D + lane * 4;
   const float inv = 1.0f / float(r1 - r0);
@@ -52,57 +56,71 @@ inline void pool(const device T* Q, const device T* K, const device T* V, device
   *(device float4*)(vc + o) = sv;
 }
 
-// One BQ-row query tile (inside one 64-row Sol-Attn query block). The online softmax starts
-// from the block's pooled tail (pm: max, pl: denominator, po: numerator, log2 domain) and
-// visits only the key blocks the routing mask marks exact; exact logits use the centred
-// key, q.(k - kmean), like the reference.
+// One BQ-row query tile (inside one 64-row Sol-Attn query block). Stages Q into Qs, caches Oc's
+// row map once, and uses lazy-max (+8 log2 headroom) to skip Oc rescaling on most exact blocks.
 template <typename T>
 inline void sattn(device T* Q, device T* K, device T* V, device T* O, constant long* P,
                   const device uchar* mask, const device float* kmean, const device float* pm,
                   const device float* pl, const device float* po, float scale,
-                  uint3 tgid, uint tid, threadgroup float* Ss, threadgroup half* Ps, threadgroup float* rowbuf) {
+                  uint3 tgid, uint tid, threadgroup float* Ss, threadgroup half* Ps,
+                  threadgroup T* Qs, threadgroup float* rowbuf, threadgroup uint* rescale) {
   const int Tn = P[0], H = P[1], n = P[2];
   const int b = tgid.z, tiles = (Tn + BQ - 1) / BQ, h = int(tgid.x) / tiles, q0 = int(tgid.x) % tiles * BQ;
   const int qr = min(BQ, Tn - q0), qb = q0 / BLOCK, bh = b * H + h;
-  device T* Qp = Q + b * P[3] + q0 * P[4] + h * P[5];
-  device T* Kp = K + b * P[6] + h * P[8];
-  device T* Vp = V + b * P[9] + h * P[11];
-  const int qsl = P[4], ksl = P[7], vsl = P[10];
+  device T* Qp = Q + long(b) * P[3] + long(q0) * P[4] + long(h) * P[5];
+  device T* Kp = K + long(b) * P[6] + long(h) * P[8];
+  device T* Vp = V + long(b) * P[9] + long(h) * P[11];
+  const long qsl = P[4], ksl = P[7], vsl = P[10];
   const device uchar* mrow = mask + (long(bh) * n + qb) * n;
   const long pr_ = long(bh) * n + qb;
+
+  // Stage Q tile into threadgroup memory once (read on every exact key block instead of DRAM).
+  for (uint i = tid; i < (BQ * D) / 4; i += NSG * 32) {
+    const int r = int(i / (D / 4)), c = int(i % (D / 4)) * 4;
+    *(threadgroup vec<T, 4>*)(Qs + r * D + c) = (r < qr) ? *(const device vec<T, 4>*)(Qp + long(r) * qsl + c) : vec<T, 4>(0);
+  }
+  if (tid == 0) { rescale[0] = 0; rescale[1] = 0; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   constexpr auto dqk = matmul2d_descriptor(BQ, BKV, D, false, true, false, matmul2d_descriptor::mode::multiply);
   matmul2d<dqk, execution_simdgroups<NSG>> qk;
   constexpr auto dpv = matmul2d_descriptor(BQ, D, BKV, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<dpv, execution_simdgroups<NSG>> pv;
 
-  auto tQ = tensor(Qp, dextents<int, 2>{D, qr}, array<int, 2>{1, qsl});
+  auto tQ = tensor<threadgroup T, dextents<int32_t, 2>, tensor_inline>(Qs, dextents<int32_t, 2>(D, BQ)).template slice<D, BQ>(0, 0);
   auto tS = tensor(Ss, dextents<int, 2>{BKV, BQ}, array<int, 2>{1, BKV});
   auto tP0 = tensor(Ps, dextents<int, 2>{BKV, BQ}, array<int, 2>{1, BKV});
-  auto tV0 = tensor(Vp, dextents<int, 2>{D, BKV}, array<int, 2>{1, vsl});
+  auto tV0 = tensor(Vp, dextents<int, 2>{D, BKV}, array<int, 2>{1, int(vsl)});
   using PT = __tensor_ops_detail::__remove_addrspace_t<decltype(tP0)>;
   using VT = __tensor_ops_detail::__remove_addrspace_t<decltype(tV0)>;
   auto Oc = pv.get_destination_cooperative_tensor<PT, VT, float>();
-  for (uint16_t i = 0; i < Oc.get_capacity(); ++i)
-    if (Oc.is_valid_element(i)) Oc[i] = po[pr_ * D + Oc.get_multidimensional_index(i)[0]];
+  ushort orow[OCAP];
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < OCAP; ++i) {
+    auto idx = Oc.get_multidimensional_index(i);
+    orow[i] = idx[1];
+    Oc[i] = po[pr_ * D + idx[0]];
+  }
 
   const int row = tid / TPR, c0 = (tid % TPR) * CPT;
-  // q.kmean for this row: TPR threads x 32 dims, combined over the row's lanes
+  // q.kmean for this row from staged Qs: TPR threads x 32 dims, combined over the row's lanes
   float qkm = 0.0f;
   if (row < qr) {
-    const device T* qrow = Qp + row * qsl + (tid % TPR) * (D / TPR);
+    const threadgroup T* qrow = Qs + row * D + (tid % TPR) * (D / TPR);
     const device float* km = kmean + long(bh) * D + (tid % TPR) * (D / TPR);
-    for (int d = 0; d < D / TPR; d += 4) qkm += dot(float4(*(const device vec<T, 4>*)(qrow + d)), *(const device float4*)(km + d));
+    for (int d = 0; d < D / TPR; d += 4) qkm += dot(float4(*(const threadgroup vec<T, 4>*)(qrow + d)), *(const device float4*)(km + d));
   }
   for (int o = 1; o < TPR; o <<= 1) qkm += simd_shuffle_xor(qkm, ushort(o));
   float m = pm[pr_], l = pl[pr_];
   const float sl2 = scale * M_LOG2E_F;
+  int it = 0;
   for (int kb = 0; kb < n; ++kb) {
     if (!mrow[kb]) continue;   // uniform over the tile: all its rows share one query block
     const int k0 = kb * BLOCK, kr = min(BKV, Tn - k0);
-    auto tK = tensor(Kp + k0 * ksl, dextents<int, 2>{D, kr}, array<int, 2>{1, ksl});
+    auto tK = tensor(Kp + long(k0) * ksl, dextents<int, 2>{D, kr}, array<int, 2>{1, int(ksl)});
     qk.run(tQ, tK, tS);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) rescale[(it + 1) & 1] = 0;
     const threadgroup float4* sr = (const threadgroup float4*)(Ss + row * BKV + c0);
     float sv[CPT];
     for (int j = 0; j < CPT / 4; ++j) {
@@ -115,26 +133,46 @@ inline void sattn(device T* Q, device T* K, device T* V, device T* O, constant l
       bm = max(bm, sv[j]);
     }
     for (int o = 1; o < TPR; o <<= 1) bm = max(bm, simd_shuffle_xor(bm, ushort(o)));
-    const float mn = max(m, bm);
-    const float alpha = fast::exp2(m - mn);
+    const bool moved = bm > m + 8.0f;
+    const float mn = moved ? bm : m;
+    const float alpha = moved ? fast::exp2(m - mn) : 1.0f;
     m = mn;
     float bs = 0.0f;
     threadgroup half4* pw = (threadgroup half4*)(Ps + row * BKV + c0);
-    for (int j = 0; j < CPT / 4; ++j) {
-      const float4 p = float4(fast::exp2(sv[4 * j] - mn), fast::exp2(sv[4 * j + 1] - mn),
-                              fast::exp2(sv[4 * j + 2] - mn), fast::exp2(sv[4 * j + 3] - mn));
-      bs += p.x + p.y + p.z + p.w;
-      pw[j] = half4(p);
+    if (kr < BKV) {
+      for (int j = 0; j < CPT / 4; ++j) {
+        const int base_c = c0 + 4 * j;
+        const bool4 mc = int4(base_c, base_c + 1, base_c + 2, base_c + 3) < kr;
+        const float4 p = select(float4(0.0f),
+                                float4(fast::exp2(sv[4 * j] - mn), fast::exp2(sv[4 * j + 1] - mn),
+                                       fast::exp2(sv[4 * j + 2] - mn), fast::exp2(sv[4 * j + 3] - mn)),
+                                mc);
+        bs += p.x + p.y + p.z + p.w;
+        pw[j] = half4(p);
+      }
+    } else {
+      for (int j = 0; j < CPT / 4; ++j) {
+        const float4 p = float4(fast::exp2(sv[4 * j] - mn), fast::exp2(sv[4 * j + 1] - mn),
+                                fast::exp2(sv[4 * j + 2] - mn), fast::exp2(sv[4 * j + 3] - mn));
+        bs += p.x + p.y + p.z + p.w;
+        pw[j] = half4(p);
+      }
     }
     for (int o = 1; o < TPR; o <<= 1) bs += simd_shuffle_xor(bs, ushort(o));
     l = l * alpha + bs;
-    if (tid % TPR == 0) rowbuf[row] = alpha;
+    if (tid % TPR == 0) {
+      rowbuf[row] = alpha;
+      if (moved) rescale[it & 1] = 1;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint16_t i = 0; i < Oc.get_capacity(); ++i)
-      if (Oc.is_valid_element(i)) Oc[i] *= rowbuf[Oc.get_multidimensional_index(i)[1]];
+    if (rescale[it & 1]) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < OCAP; ++i) Oc[i] *= rowbuf[orow[i]];
+    }
     auto tP = tensor(Ps, dextents<int, 2>{kr, BQ}, array<int, 2>{1, BKV});
-    auto tV = tensor(Vp + k0 * vsl, dextents<int, 2>{D, kr}, array<int, 2>{1, vsl});
+    auto tV = tensor(Vp + long(k0) * vsl, dextents<int, 2>{D, kr}, array<int, 2>{1, int(vsl)});
     pv.run(tP, tV, Oc);
+    ++it;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid % TPR == 0) rowbuf[row] = 1.0f / max(l, 1e-30f);
@@ -160,8 +198,10 @@ kernel void sattn_##S(device T* Q [[buffer(0)]], device T* K [[buffer(1)]], devi
                       uint tid [[thread_index_in_threadgroup]]) { \
   threadgroup float Ss[BQ * BKV]; \
   threadgroup half Ps[BQ * BKV]; \
+  threadgroup T Qs[BQ * D]; \
   threadgroup float rowbuf[BQ]; \
-  sattn<T>(Q, K, V, O, P, mask, kmean, pm, pl, po, scale, tgid, tid, Ss, Ps, rowbuf); \
+  threadgroup uint rescale[2]; \
+  sattn<T>(Q, K, V, O, P, mask, kmean, pm, pl, po, scale, tgid, tid, Ss, Ps, Qs, rowbuf, rescale); \
 }
 KERNELS(bf16, bfloat)
 KERNELS(f16, half)
@@ -225,22 +265,25 @@ def _sol_attn_mps(q, k, v, tau, scale, sink_blocks, sink_q, topk_ratio, tail):
     return out
 
 
-def _eligible(q, k, v, key_bias, block_len, coarse_gate):
-    return (q.device.type == "mps" and q.dim() == 4 and q.shape[-1] == 128 and q.dtype in _SUFFIX
+def _eligible(q, k, v, key_bias, block_len, coarse_gate, q_offset=0):
+    return (q.device.type == "mps" and k.device == q.device and v.device == q.device
+            and q.dim() == 4 and q.shape[-1] == 128 and q.numel() > 0 and q.dtype in _SUFFIX
             and k.shape == q.shape and v.shape == q.shape and k.dtype == q.dtype and v.dtype == q.dtype
             and q.stride(-1) == 1 and k.stride(-1) == 1 and v.stride(-1) == 1
-            and key_bias is None and block_len is None and coarse_gate is None)
+            and q.storage_offset() % 4 == 0 and k.storage_offset() % 4 == 0 and v.storage_offset() % 4 == 0
+            and all(st % 4 == 0 for st in (*q.stride()[:3], *k.stride()[:3], *v.stride()[:3]))
+            and key_bias is None and block_len is None and coarse_gate is None and q_offset == 0)
 
 
 def sol_attn(q, k, v, tau=1.0, scale=None, sink_blocks=None, sink_q=None, key_bias=None, topk_ratio=0.0,
-             tail=True, block_len=None, coarse_gate=None, token_aug=0):
+             tail=True, block_len=None, coarse_gate=None, token_aug=0, q_offset=0, **kwargs):
     """comfy_kitchen.sol_attn on MPS (``token_aug`` is CUDA-only refinement; the reference ignores it too)."""
     from . import _caps
-    if _eligible(q, k, v, key_bias, block_len, coarse_gate) and _caps.kernel_ready("sol_attn", _verify):
+    if not kwargs and _eligible(q, k, v, key_bias, block_len, coarse_gate, q_offset) and _caps.kernel_ready("sol_attn", _verify):
         return _sol_attn_mps(q, k, v, tau, scale, sink_blocks, sink_q, topk_ratio, tail)
     return _orig["sol_attn"](q, k, v, tau=tau, scale=scale, sink_blocks=sink_blocks, sink_q=sink_q,
                              key_bias=key_bias, topk_ratio=topk_ratio, tail=tail, block_len=block_len,
-                             coarse_gate=coarse_gate, token_aug=token_aug)
+                             coarse_gate=coarse_gate, token_aug=token_aug, q_offset=q_offset, **kwargs)
 
 
 def _verify():
@@ -285,7 +328,7 @@ def _patch_node():
                     return f"head_dim {dim_head} != 128"
                 if q.shape != k.shape or q.shape != v.shape:
                     return "cross-attention or GQA (kept dense)"
-                if q.dtype not in (torch.bfloat16, torch.float16, torch.float32) or k.dtype != q.dtype or v.dtype != q.dtype:
+                if q.dtype not in (torch.bfloat16, torch.float16) or k.dtype != q.dtype or v.dtype != q.dtype:
                     return f"dtypes {q.dtype}/{k.dtype}/{v.dtype}"
                 return None
             return _orig_f(q, k, v, dim_head)
@@ -307,8 +350,10 @@ def install():
         return
     if not hasattr(ck, "sol_attn"):
         return
+    from ._common import rebind_everywhere
     _orig["sol_attn"] = ck.sol_attn
     ck.sol_attn = sol_attn
+    rebind_everywhere(_orig["sol_attn"], sol_attn)
     _patch_node()
     from ._common import on_first_model_load
     on_first_model_load(_patch_node)

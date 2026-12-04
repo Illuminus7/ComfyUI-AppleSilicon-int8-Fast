@@ -124,6 +124,106 @@ inline void mod_scale_shift_idx(device T* h, const device float* scale, const de
   *(device vec<T, 4>*)(h + e) = vec<T, 4>(v * (1.0f + *(const device float4*)(scale + o)) + *(const device float4*)(shift + o));
 }
 
+// x[r, c] += other[r, c] * gate[c] over one contiguous segment, in place
+template <typename T>
+inline void mod_gate(device T* x, const device T* other, const device float* gate, uint D, uint i) {
+  const uint e = i * 4, c = e % D;
+  const float4 xv = float4(*(device vec<T, 4>*)(x + e));
+  const float4 ov = float4(*(const device vec<T, 4>*)(other + e));
+  *(device vec<T, 4>*)(x + e) = vec<T, 4>(xv + ov * *(const device float4*)(gate + c));
+}
+
+template <typename T>
+inline void mod_gate_idx(device T* x, const device T* other, const device float* gate,
+                         const device int* idx, uint D, uint i) {
+  const uint e = i * 4, c = e % D;
+  const ulong o = ulong(idx[e / D]) * D + c;
+  const float4 xv = float4(*(device vec<T, 4>*)(x + e));
+  const float4 ov = float4(*(const device vec<T, 4>*)(other + e));
+  *(device vec<T, 4>*)(x + e) = vec<T, 4>(xv + ov * *(const device float4*)(gate + o));
+}
+
+// Single-pass register-buffered RMSNorm(x, w, eps) * (1 + scale) + shift -> out + int8 (q, qs)
+// for DiTBlock norm1 -> qkv_proj and norm2 -> fc1. Reads x once from DRAM instead of 3 passes.
+template <typename T, bool ROT, bool HAS_IDX, int NSG, int MAXG>
+inline void norm_mod_seg_q_impl(const device T* x, device T* out, const device T* wt, const device float* wf,
+                                const device float* scale, const device float* shift, const device int* idx,
+                                device char* q, device float* qs, uint D, float eps, uint w_f32, uint row,
+                                uint sg, uint lane, threadgroup float* red_ss, threadgroup float* red_am) {
+  x += ulong(row) * D;
+  out += ulong(row) * D;
+  q += ulong(row) * D;
+  const uint ng = D >> 8;
+  float buf[MAXG][8];
+  float ss = 0.0f;
+  int cnt = 0;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    const uint off = (gi << 8) + lane * 8;
+    const device vec<T, 4>* xv = (const device vec<T, 4>*)(x + off);
+    const float4 a = float4(xv[0]), b = float4(xv[1]);
+    buf[cnt][0]=a.x; buf[cnt][1]=a.y; buf[cnt][2]=a.z; buf[cnt][3]=a.w;
+    buf[cnt][4]=b.x; buf[cnt][5]=b.y; buf[cnt][6]=b.z; buf[cnt][7]=b.w;
+    ss += dot(a, a) + dot(b, b);
+    ++cnt;
+  }
+  ss = simd_sum(ss);
+  if (lane == 0) red_ss[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  ss = simd_sum((lane < NSG) ? red_ss[lane] : 0.0f);
+  const float inv = rsqrt(ss / float(D) + eps);
+  const ulong moff = HAS_IDX ? ulong(idx[row]) * D : 0ul;
+  float amax = 0.0f;
+  cnt = 0;
+  for (uint gi = sg; gi < ng; gi += NSG) {
+    const uint off = (gi << 8) + lane * 8;
+    float4 w0, w1;
+    if (w_f32) {
+      const device float4* wv = (const device float4*)(wf + off);
+      w0 = wv[0]; w1 = wv[1];
+    } else {
+      const device vec<T, 4>* wv = (const device vec<T, 4>*)(wt + off);
+      w0 = float4(wv[0]); w1 = float4(wv[1]);
+    }
+    const device float4* sv = (const device float4*)(scale + moff + off);
+    const device float4* hv = (const device float4*)(shift + moff + off);
+    float4 a = float4(buf[cnt][0], buf[cnt][1], buf[cnt][2], buf[cnt][3]) * inv * w0;
+    float4 b = float4(buf[cnt][4], buf[cnt][5], buf[cnt][6], buf[cnt][7]) * inv * w1;
+    a = a * (1.0f + sv[0]) + hv[0];
+    b = b * (1.0f + sv[1]) + hv[1];
+    const vec<T, 4> a_t = vec<T, 4>(a), b_t = vec<T, 4>(b);
+    device vec<T, 4>* ov = (device vec<T, 4>*)(out + off);
+    ov[0] = a_t; ov[1] = b_t;
+    a = float4(a_t); b = float4(b_t);
+    buf[cnt][0]=a.x; buf[cnt][1]=a.y; buf[cnt][2]=a.z; buf[cnt][3]=a.w;
+    buf[cnt][4]=b.x; buf[cnt][5]=b.y; buf[cnt][6]=b.z; buf[cnt][7]=b.w;
+    if (ROT) hadamard256_unscaled(buf[cnt]);
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 8; ++j) amax = max(amax, fabs(buf[cnt][j]));
+    ++cnt;
+  }
+  rowq_buf_write<ROT, NSG, MAXG>(buf, q, qs + row, D, amax, sg, lane, red_am);
+}
+
+#define H3NM_ONE(NAME, S, T, RS, ROT, HIDX, NSG, MAXG) \
+kernel void NAME##_##NSG##_##S##_##RS(const device T* x [[buffer(0)]], device T* out [[buffer(1)]], \
+                                      const device T* wt [[buffer(2)]], const device float* wf [[buffer(3)]], \
+                                      const device float* scale [[buffer(4)]], const device float* shift [[buffer(5)]], \
+                                      const device int* idx [[buffer(6)]], device char* q [[buffer(7)]], \
+                                      device float* qs [[buffer(8)]], constant uint& D [[buffer(9)]], \
+                                      constant float& eps [[buffer(10)]], constant uint& w_f32 [[buffer(11)]], \
+                                      uint row [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+                                      uint lane [[thread_index_in_simdgroup]]) { \
+  threadgroup float red_ss[NSG]; \
+  threadgroup float red_am[NSG]; \
+  norm_mod_seg_q_impl<T, ROT, HIDX, NSG, MAXG>(x, out, wt, wf, scale, shift, idx, q, qs, D, eps, w_f32, \
+                                               row, sg, lane, red_ss, red_am); \
+}
+#define H3NM_SET(S, T, RS, ROT) \
+H3NM_ONE(norm_mod_seg_q, S, T, RS, ROT, false, 8, 4) \
+H3NM_ONE(norm_mod_seg_q, S, T, RS, ROT, false, 16, 4) \
+H3NM_ONE(norm_mod_seg_idx_q, S, T, RS, ROT, true, 8, 4) \
+H3NM_ONE(norm_mod_seg_idx_q, S, T, RS, ROT, true, 16, 4)
+
 #define KERNELS(S, T) \
 /* q/k: [B, S, H, D] with strides P = {sb, ss, sh}; table batch stride P[3] (0 when shared) */ \
 kernel void rms_rope_##S(device T* q [[buffer(0)]], device T* k [[buffer(1)]], const device T* f [[buffer(2)]], \
@@ -148,6 +248,18 @@ kernel void mod_scale_shift_idx_##S(device T* h [[buffer(0)]], const device floa
                                     constant uint& D [[buffer(4)]], uint i [[thread_position_in_grid]]) { \
   mod_scale_shift_idx<T>(h, scale, shift, idx, D, i); \
 } \
+kernel void mod_gate_##S(device T* x [[buffer(0)]], const device T* other [[buffer(1)]], \
+                         const device float* gate [[buffer(2)]], constant uint& D [[buffer(3)]], \
+                         uint i [[thread_position_in_grid]]) { \
+  mod_gate<T>(x, other, gate, D, i); \
+} \
+kernel void mod_gate_idx_##S(device T* x [[buffer(0)]], const device T* other [[buffer(1)]], \
+                             const device float* gate [[buffer(2)]], const device int* idx [[buffer(3)]], \
+                             constant uint& D [[buffer(4)]], uint i [[thread_position_in_grid]]) { \
+  mod_gate_idx<T>(x, other, gate, idx, D, i); \
+} \
+H3NM_SET(S, T, r, true) \
+H3NM_SET(S, T, n, false) \
 /* out[r, c] = silu(x[r, c]) * x[r, F + c] */ \
 kernel void swiglu_##S(const device T* x [[buffer(0)]], device T* out [[buffer(1)]], constant uint& F [[buffer(2)]], \
                        uint i [[thread_position_in_grid]]) { \
@@ -193,7 +305,8 @@ def _ready():
 
 
 def _rope_eligible(q, k, freqs_cis, q_scale, k_scale, rot_dim):
-    if not (q.device.type == "mps" and q.dtype in _SUFFIX and k.dtype == q.dtype and freqs_cis.dtype == q.dtype):
+    if not (q.device.type == "mps" and k.device == q.device and freqs_cis.device == q.device
+            and q.dtype in _SUFFIX and k.dtype == q.dtype and freqs_cis.dtype == q.dtype):
         return False
     D = q.shape[-1]
     half = rot_dim // 2
@@ -226,18 +339,23 @@ def _mod_scale_shift(h, shift, scale, segments):
     segment the stock way, so one odd segment no longer sends every segment to stock."""
     D = h.shape[-1]
     if not (h.device.type == "mps" and h.dtype in _SUFFIX and h.is_contiguous() and D % 4 == 0
-            and scale.dim() == 2 and shift.dim() == 2 and scale.shape[-1] == D and shift.shape[-1] == D
-            and _ready()):
+            and h.numel() > 0 and scale.dim() == 2 and shift.dim() == 2
+            and scale.shape[-1] == D and shift.shape[-1] == D and _ready()):
         return _orig["_mod_scale_shift"](h, shift, scale, segments)
     # the tables are a few rows (timesteps x modalities): one fp32 copy per call, sliced per segment
     sc = scale.to(device=h.device, dtype=torch.float32).contiguous()
     sh = shift.to(device=h.device, dtype=torch.float32).contiguous()
     rows = h.view(-1, D)
+    nrows, nmod = rows.shape[0], sc.shape[0]
     for a, b, row in segments:
         if b <= a:
             continue
-        if isinstance(row, int):
-            _fn("mod_scale_shift", h.dtype)(rows[a:b], sc[row], sh[row], D, threads=((b - a) * D // 4, 1, 1))
+        if a < 0 or b > nrows:
+            _orig["_mod_scale_shift"](h, shift, scale, [(a, b, row)])
+            continue
+        if isinstance(row, int) and not isinstance(row, bool) and -nmod <= row < nmod:
+            r_idx = row if row >= 0 else nmod + row
+            _fn("mod_scale_shift", h.dtype)(rows[a:b], sc[r_idx], sh[r_idx], D, threads=((b - a) * D // 4, 1, 1))
         elif (isinstance(row, torch.Tensor) and row.dim() == 1 and row.numel() == b - a
               and not row.is_floating_point()):
             idx = row.to(device=h.device, dtype=torch.int32).contiguous()
@@ -245,6 +363,138 @@ def _mod_scale_shift(h, shift, scale, segments):
         else:
             _orig["_mod_scale_shift"](h, shift, scale, [(a, b, row)])
     return h
+
+
+def _mod_gate(x, gate, other, segments):
+    """Stock _mod_gate (x[a:b] += other[a:b] * gate[row]) in one Metal pass per segment."""
+    D = x.shape[-1]
+    if not (x.device.type == "mps" and other.device == x.device
+            and x.dtype in _SUFFIX and other.dtype == x.dtype
+            and x.shape == other.shape and x.is_contiguous() and other.is_contiguous()
+            and D % 4 == 0 and x.numel() > 0 and gate.dim() == 2 and gate.shape[-1] == D
+            and _ready()):
+        return _orig["_mod_gate"](x, gate, other, segments)
+    g = gate.to(device=x.device, dtype=torch.float32).contiguous()
+    xr = x.view(-1, D)
+    orr = other.view(-1, D)
+    nrows, nmod = xr.shape[0], g.shape[0]
+    for a, b, row in segments:
+        if b <= a:
+            continue
+        if a < 0 or b > nrows:
+            _orig["_mod_gate"](x, gate, other, [(a, b, row)])
+            continue
+        if isinstance(row, int) and not isinstance(row, bool) and -nmod <= row < nmod:
+            r_idx = row if row >= 0 else nmod + row
+            _fn("mod_gate", x.dtype)(xr[a:b], orr[a:b], g[r_idx], D, threads=((b - a) * D // 4, 1, 1))
+        elif (isinstance(row, torch.Tensor) and row.dim() == 1 and row.numel() == b - a
+              and not row.is_floating_point()):
+            idx = row.to(device=x.device, dtype=torch.int32).contiguous()
+            _fn("mod_gate_idx", x.dtype)(xr[a:b], orr[a:b], g, idx, D, threads=((b - a) * D // 4, 1, 1))
+        else:
+            _orig["_mod_gate"](x, gate, other, [(a, b, row)])
+    return x
+
+
+def _prep_norm_weight(w, x):
+    if w.device == x.device and w.dtype == x.dtype:
+        wc = w if w.is_contiguous() else w.contiguous()
+        return wc, x, 0
+    if w.device == x.device and w.dtype == torch.float32:
+        wc = w if w.is_contiguous() else w.contiguous()
+        return x, wc, 1
+    return x, w.to(device=x.device, dtype=torch.float32).contiguous(), 1
+
+
+def _norm_mod_seg_q_run(x, norm, shift, scale, segments, convrot):
+    """Single-pass RMSNorm + segmented adaLN scale/shift + rotate/quantize -> (h, (convrot, q, qs))."""
+    S, D = x.shape
+    sc = scale.to(device=x.device, dtype=torch.float32).contiguous()
+    sh = shift.to(device=x.device, dtype=torch.float32).contiguous()
+    wt, wf, w_f32 = _prep_norm_weight(norm.weight, x)
+    eps = float(torch.finfo(x.dtype).eps if norm.eps is None else norm.eps)
+    out = torch.empty_like(x)
+    q = torch.empty(S, D, device=x.device, dtype=torch.int8)
+    qs = torch.empty(S, device=x.device, dtype=torch.float32)
+    nsg = 8 if D <= 8192 else 16
+    tail = f"{nsg}_{_SUFFIX[x.dtype]}_{'r' if convrot else 'n'}"
+    k_int = getattr(_lib, f"norm_mod_seg_q_{tail}")
+    k_idx = getattr(_lib, f"norm_mod_seg_idx_q_{tail}")
+    nmod = sc.shape[0]
+    for a, b, row in segments:
+        if b <= a:
+            continue
+        seg_n = b - a
+        if isinstance(row, int) and not isinstance(row, bool):
+            r_idx = row if row >= 0 else nmod + row
+            k_int(x[a:b], out[a:b], wt, wf, sc[r_idx], sh[r_idx], x, q[a:b], qs[a:b],
+                  D, eps, w_f32, threads=(seg_n * nsg * 32, 1, 1), group_size=(nsg * 32, 1, 1))
+        else:
+            idx = row.to(device=x.device, dtype=torch.int32).contiguous()
+            k_idx(x[a:b], out[a:b], wt, wf, sc, sh, idx, q[a:b], qs[a:b],
+                  D, eps, w_f32, threads=(seg_n * nsg * 32, 1, 1), group_size=(nsg * 32, 1, 1))
+    return out, (convrot, q, qs)
+
+
+def _segments_cover(S, nmod, segments):
+    covered = 0
+    for a, b, row in segments:
+        if b < a or a < 0 or b > S:
+            return False
+        if b == a:
+            continue
+        if isinstance(row, int) and not isinstance(row, bool):
+            if not (-nmod <= row < nmod):
+                return False
+        elif not (isinstance(row, torch.Tensor) and row.dim() == 1 and row.numel() == b - a
+                  and not row.is_floating_point()):
+            return False
+        covered += b - a
+    return covered == S
+
+
+def _norm_mod_seg_q(x, norm, shift, scale, segments, linear):
+    """Fused norm + _mod_scale_shift (+ pre-quantize for an int8 downstream linear), else stock."""
+    if (x.device.type == "mps" and x.dtype in _SUFFIX and x.dim() == 2 and x.is_contiguous()
+            and x.numel() > 0 and x.shape[1] <= 16384 and x.shape[1] % 256 == 0
+            and getattr(norm, "weight", None) is not None and norm.weight.numel() == x.shape[1]
+            and not getattr(norm, "weight_function", None) and not getattr(norm, "bias_function", None)
+            and scale.dim() == 2 and shift.dim() == 2
+            and scale.shape[-1] == x.shape[1] and shift.shape[-1] == x.shape[1]
+            and _segments_cover(x.shape[0], scale.shape[0], segments)
+            and _ready() and _q_ok()):
+        convrot = quant_target(x, linear)
+        if convrot is not None:
+            try:
+                return _norm_mod_seg_q_run(x, norm, shift, scale, segments, convrot)
+            except Exception as e:
+                fused_failed("MiniMax H3 norm_mod_seg_q", e)
+    return _mod_scale_shift(norm(x), shift, scale, segments), None
+
+
+def _dit_block_forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
+    import comfy.model_management
+    if comfy.model_management.in_training:
+        return _orig["DiTBlock"](self, x, t_emb, mod_segments, rope_freqs,
+                                 transformer_options=transformer_options, attention=attention)
+    attention = self.attn if attention is None else attention
+    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
+    qkv_lin = getattr(attention, "qkv_proj", None)
+    if qkv_lin is not None:
+        h, q_msa = _norm_mod_seg_q(x, self.norm1, shift_msa, scale_msa, mod_segments, qkv_lin)
+    else:
+        h, q_msa = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments), None
+    with shared_activation(h, q_msa):
+        attn_out = attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options)
+    x = _mod_gate(x, gate_msa, attn_out, mod_segments)
+    fc1_lin = getattr(self.mlp, "fc1", None)
+    if fc1_lin is not None:
+        h, q_mlp = _norm_mod_seg_q(x, self.norm2, shift_mlp, scale_mlp, mod_segments, fc1_lin)
+    else:
+        h, q_mlp = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments), None
+    with shared_activation(h, q_mlp):
+        mlp_out = self.mlp(h)
+    return _mod_gate(x, gate_mlp, mlp_out, mod_segments)
 
 
 def _swiglu_q(x, linear):
@@ -372,6 +622,22 @@ def _verify():
     _fn("mod_scale_shift_idx", torch.bfloat16)(got, sc.to("mps"), sh.to("mps"), idx.to("mps", torch.int32), 256,
                                                 threads=(30 * 64, 1, 1))
     errs.append(((got.cpu().float() - want).norm() / want.norm()).item())
+    # _mod_gate (both int-row segments and per-token masked denoise)
+    other = torch.randn(30, 256, generator=g)
+    gt_ref_fn = _orig.get("_mod_gate")
+    if gt_ref_fn is None:
+        import comfy.ldm.minimax.model as hm
+        gt_ref_fn = hm._mod_gate
+    want_g = gt_ref_fn(h.clone(), sc, other, segs)
+    got_g = h.to("mps", torch.bfloat16)
+    oth_m = other.to("mps", torch.bfloat16)
+    for a, b, row in segs:
+        _fn("mod_gate", torch.bfloat16)(got_g[a:b], oth_m[a:b], sc[row].to("mps"), 256, threads=((b - a) * 64, 1, 1))
+    errs.append(((got_g.cpu().float() - want_g).norm() / want_g.norm()).item())
+    want_gi = gt_ref_fn(h.clone(), sc, other, [(0, 30, idx)])
+    got_gi = h.to("mps", torch.bfloat16)
+    _fn("mod_gate_idx", torch.bfloat16)(got_gi, oth_m, sc.to("mps"), idx.to("mps", torch.int32), 256, threads=(30 * 64, 1, 1))
+    errs.append(((got_gi.cpu().float() - want_gi).norm() / want_gi.norm()).item())
     x = torch.randn(9, 2 * 64, generator=g)
     got = torch.empty(9, 64, device="mps", dtype=torch.bfloat16)
     _fn("swiglu", torch.bfloat16)(x.to("mps", torch.bfloat16), got, 64, threads=(9 * 16, 1, 1))
@@ -385,10 +651,8 @@ def _verify():
 
 
 def _verify_q(g):
-    """swiglu_q (single pass for F <= 16384 with 8 or 16 simdgroups, swiglu + rowq above): its
-    activation equal to the swiglu shader's, the write-out and no-write-out variants agreeing,
-    and its int8 values and scales bit-equal to the separate rotq pass on that activation. A
-    mismatch turns off only the pre-quantized SwiGLU paths."""
+    """swiglu_q and norm_mod_seg_q: activations match reference and int8 (q, scale) is bit-equal to
+    separate rotq on the written activation. A mismatch turns off only the pre-quantized paths."""
     from . import _caps
     from . import int8_linear_kernel_mps as I
     if not I._int8_ready():
@@ -406,11 +670,28 @@ def _verify_q(g):
                 if F <= 16384:
                     _, (_, q2, s2) = _swiglu_q_run(x, rot, write_out=False)
                     ok &= torch.equal(q, q2) and torch.equal(s, s2)
+        # Verify norm_mod_seg_q (both int-row and masked idx segments)
+        D = 256
+        norm = torch.nn.RMSNorm(D, eps=1e-6, device="mps", dtype=torch.bfloat16)
+        norm.weight.data = (torch.randn(D, generator=g) * 0.5 + 1.0).to("mps", torch.bfloat16)
+        xn = (torch.randn(10, D, generator=g) * 2).to("mps", torch.bfloat16)
+        sc = (torch.randn(3, D, generator=g) * 0.2).to("mps")
+        sh = (torch.randn(3, D, generator=g) * 0.2).to("mps")
+        idx_t = torch.tensor([0, 2, 1, 0, 1], device="mps")
+        segs = [(0, 5, 1), (5, 10, idx_t)]
+        ref_n = _orig["_mod_scale_shift"](
+            torch.nn.functional.rms_norm(xn.float(), (D,), norm.weight.float(), 1e-6).cpu(),
+            sh.cpu(), sc.cpu(), [(0, 5, 1), (5, 10, idx_t.cpu())])
+        for rot in (True, False):
+            out, (_, q, s) = _norm_mod_seg_q_run(xn, norm, sh, sc, segs, rot)
+            qr, sr = I._quantize_activation(out, rot)
+            rel = ((out.cpu().float() - ref_n).norm() / ref_n.norm()).item()
+            ok &= (rel < 0.01) and torch.equal(q, qr) and torch.equal(s, sr)
     except Exception as e:
-        print(f"{TAG} swiglu_q self-check raised ({e!r}).")
+        print(f"{TAG} swiglu_q/norm_mod_seg_q self-check raised ({e!r}).")
         ok = False
     if not ok:
-        print(f"{TAG} swiglu_q self-check mismatch; fc2's input is no longer pre-quantized.")
+        print(f"{TAG} swiglu_q/norm_mod_seg_q self-check mismatch; pre-quantized H3 paths disabled.")
         _caps.mark_kernel_failed("minimax_h3_q")
 
 
@@ -430,19 +711,25 @@ def install():
     ck = comfy.quant_ops.ck
     _orig["rms_rope_split_half_"] = ck.rms_rope_split_half_
     _orig["_mod_scale_shift"] = hm._mod_scale_shift
+    _orig["_mod_gate"] = hm._mod_gate
     _orig["swiglu"] = comfy.ops.INPUT_ACT_EAGER["swiglu"]
     from . import _upstream
+    from ._common import rebind_everywhere
     ck.rms_rope_split_half_ = _rms_rope_split_half_
     if _upstream.allow("comfy.ops:_swiglu_eager", _orig["swiglu"], TAG):
         comfy.ops.INPUT_ACT_EAGER["swiglu"] = _swiglu
     _orig["MLP"] = hm.MLP.forward
     if _upstream.allow("comfy.ldm.minimax.model:MLP.forward", hm.MLP.forward, TAG):
         hm.MLP.forward = _mlp_forward
+    _orig["DiTBlock"] = hm.DiTBlock.forward
+    if _upstream.allow("comfy.ldm.minimax.model:DiTBlock.forward", hm.DiTBlock.forward, TAG):
+        hm.DiTBlock.forward = _dit_block_forward
     # block forwards (stock, and nodes that copy it such as KJ's MiniMaxLowVRAMAttention)
-    # bind _mod_scale_shift by name at import
+    # bind _mod_scale_shift / _mod_gate by name at import
     if _upstream.allow("comfy.ldm.minimax.model:_mod_scale_shift", _orig["_mod_scale_shift"], TAG):
-        from ._common import rebind_everywhere
         rebind_everywhere(_orig["_mod_scale_shift"], _mod_scale_shift)
+    if _upstream.allow("comfy.ldm.minimax.model:_mod_gate", _orig["_mod_gate"], TAG):
+        rebind_everywhere(_orig["_mod_gate"], _mod_gate)
     _installed = True
-    print(f"{TAG} MiniMax H3 q/k norm+RoPE, adaLN modulate and SwiGLU fused on MPS, SwiGLU also int8-quantizing "
-          f"for an int8 fc2 (self-check on first use).")
+    print(f"{TAG} MiniMax H3 q/k norm+RoPE, DiTBlock norm+mod+quant, adaLN gate/modulate and SwiGLU fused on MPS "
+          f"(self-check on first use).")

@@ -52,6 +52,7 @@ _MAXPATHLEN = 1024
 
 _TIGHT_FRACTION = 0.6             # of physical RAM; see _tight()
 _DECISION_TTL = 5.0               # seconds a per-file decision holds between weights
+_MIN_AUTO_BYTES = 256 << 10       # in auto mode skip tiny norms/biases/scales (<256 KiB)
 _SAMPLES = 64                     # values compared first: a cheap early reject
 _CK_CHUNK = 1 << 14               # words per partial sum of the checksum
 _CK_SLICE = 1 << 24               # words reduced per launch, bounding any int64 temporary
@@ -237,9 +238,24 @@ def _typed(view, dtype):
     return t if dtype == torch.uint8 else t.view(dtype)
 
 
+def _release_scratch():
+    """Drop the reusable anonymous scratch buffer so up to 256 MiB returns to macOS."""
+    global _scratch, _scratch_view
+    with _lock:
+        if _scratch is not None:
+            _scratch_view = None
+            try:
+                _scratch.close()
+            except Exception:
+                pass
+            _scratch = None
+
+
 def _move(self, device):
     """self's bytes on `device`, read from the file self is mapped from; None to fall back."""
     nbytes = self.numel() * self.element_size()
+    if _mode != "on" and nbytes < _MIN_AUTO_BYTES:
+        return None
     span = _file_span(self.data_ptr(), nbytes)
     if span is None:
         return None
@@ -266,11 +282,22 @@ def _move_from(fd, self, device, offset, nbytes):
     out = torch.empty(self.shape, dtype=self.dtype, device=device)
     flat = out.view(-1)
     item = self.element_size()
+    numel = self.numel()
     step = _SCRATCH_MAX // item
-    for i in range(0, self.numel(), step):
-        n = min(step, self.numel() - i)
-        flat[i:i + n].copy_(_typed(_read(fd, offset + i * item, n * item), self.dtype))
+    stride = max(1, numel // _SAMPLES)
+    sample_idx = list(range(0, numel, stride))[:_SAMPLES]
+    sample_chunks = []
+    si = 0
+    for i in range(0, numel, step):
+        n = min(step, numel - i)
+        host = _typed(_read(fd, offset + i * item, n * item), self.dtype)
+        while si < len(sample_idx) and sample_idx[si] < i + n:
+            sample_chunks.append(host[sample_idx[si] - i:sample_idx[si] - i + 1].clone())
+            si += 1
+        flat[i:i + n].copy_(host)
         torch.mps.synchronize()
+    sample = bytes(torch.cat(sample_chunks).contiguous().view(torch.uint8).numpy()) if sample_chunks else b""
+    _remember_sample(out, self, sample)
     return out
 
 
@@ -300,25 +327,30 @@ def _checksum(t):
     return tuple(torch.stack([v.sum(), (v * idx).sum()]).tolist())
 
 
-def _remember(out, source, host):
-    """Note which mapped tensor `out` (on MPS) was read from, with a sample of its values."""
+def _remember_sample(out, source, sample):
+    """Note which mapped tensor `out` (on MPS) was read from, with pre-collected sample bytes."""
     from torch.multiprocessing.reductions import StorageWeakRef
     if len(_sources) % 512 == 511:
         for k in [k for k, v in _sources.items() if v[0].expired()]:
             del _sources[k]
     storage = out.untyped_storage()
-    sample = bytes(_sample(host).contiguous().view(torch.uint8).numpy())
     _sources[storage._cdata] = (StorageWeakRef(storage), source.detach(), sample, _checksum(out))
+
+
+def _remember(out, source, host):
+    """Note which mapped tensor `out` (on MPS) was read from, with a sample of its values."""
+    sample = bytes(_sample(host).contiguous().view(torch.uint8).numpy())
+    _remember_sample(out, source, sample)
 
 
 def _return(self):
     """The mapped tensor self was read from, when self still holds its values; else None."""
     storage = self.untyped_storage()
-    entry = _sources.get(storage._cdata)
+    with _lock:
+        entry = _sources.pop(storage._cdata, None)
     if entry is None:
         return None
     ref, source, sample, checksum = entry
-    del _sources[storage._cdata]         # handed out once: the caller may write to it
     if ref.expired() or source.dtype != self.dtype or source.numel() != self.numel():
         return None
     if self.storage_offset() != 0 or storage.nbytes() != self.numel() * self.element_size():
@@ -447,6 +479,9 @@ def install():
     _orig_to = torch.Tensor.to
 
     def _patched_to(self, *args, **kwargs):
+        # Fast path: single dtype cast with no device arg (~95% of inference .to() calls)
+        if not kwargs and len(args) == 1 and isinstance(args[0], torch.dtype):
+            return _orig_to(self, *args)
         device = _wants_plain_move(self, args, kwargs)
         if device is not None:
             try:
@@ -469,6 +504,17 @@ def install():
         return _orig_to(self, *args, **kwargs)
 
     torch.Tensor.to = _patched_to
+    try:
+        import comfy.model_management as mm
+        orig_sec = getattr(mm, "soft_empty_cache", None)
+        if callable(orig_sec) and not getattr(orig_sec, "_asfp8_mmap_wrapped", False):
+            def soft_empty_cache(*a, **k):
+                _release_scratch()
+                return orig_sec(*a, **k)
+            soft_empty_cache._asfp8_mmap_wrapped = True
+            mm.soft_empty_cache = soft_empty_cache
+    except Exception:
+        pass
     _installed = True
     when = "always" if _mode == "on" else "when memory is tight"
     print(f"{TAG} memory-mapped weights move to MPS by uncached file reads, and back by "

@@ -47,18 +47,17 @@ def _patch_wanmodel(module):
                     self.prefetch_blocks = 0
                 self.offload_txt_emb = False
                 self.offload_img_emb = False
-                if main_dev is not None and not getattr(self, "_asfp8_blocks_moved", False):
-                    moved_any = False
+                # checked on every call, not once per model: the wrapper's sampler calls
+                # block_swap() at the start of each run, which sends blocks back to the CPU
+                if main_dev is not None:
                     for attr in ("blocks", "vace_blocks"):
                         mods = getattr(self, attr, None)
                         if mods is not None:
                             for blk in mods:
                                 first_p = next(blk.parameters(), None)
-                                if first_p is None or first_p.device != main_dev:
+                                # by type: mps:0 != mps as devices, which would move every call
+                                if first_p is not None and first_p.device.type != main_dev.type:
                                     blk.to(main_dev)
-                                    moved_any = True
-                    if not moved_any or getattr(self, "blocks_to_swap", 0) == 0:
-                        self._asfp8_blocks_moved = True
         return _orig_forward(self, *args, **kwargs)
 
     WanModel.forward = _forward

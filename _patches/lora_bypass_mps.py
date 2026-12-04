@@ -18,7 +18,9 @@ TAG = "[AppleSilicon-int8-Fast/lora_bypass]"
 _installed = False
 # Keyed by id(up) with weakref-driven eviction (never WeakKeyDictionary on torch.Tensor:
 # weakref.ref(t1) == weakref.ref(t2) invokes Tensor.__eq__ and raises on multi-element tensors).
-# Value: (weakref.ref(up), key, down_c, up_t, base_scale)
+# Value: (weakref.ref(up), key, down cast or None, up^T cast or None). Only casts are stored,
+# never up/down or a view of them: a view keeps its base alive, so up's weakref would never
+# fire and every LoRA ever loaded would stay in GPU memory.
 _cast_cache = {}
 
 
@@ -47,21 +49,28 @@ def install():
         return
 
     def _get_cached_pair(up, down, alpha, device, dtype):
-        """Cache (down, up_t, scale_base) on the target device/dtype when weights are already
-        resident on `device`, so a LoRA whose file dtype differs from compute dtype (e.g.
-        fp16/fp32 LoRA on a bf16/int8 model) isn't re-cast on every diffusion step."""
+        """(down, up_t, scale_base) on the target device/dtype. A LoRA whose file dtype differs
+        from the compute dtype (e.g. fp16/fp32 LoRA on a bf16/int8 model) is cast once while
+        its weights are resident on `device`, not on every diffusion step. Weights already in
+        the compute dtype are used as they are and never cached (see _cast_cache)."""
+        base_scale = (float(alpha) / down.shape[0]) if alpha is not None else 1.0
+        cast_up = up.device != device or up.dtype != dtype
+        cast_down = down.device != device or down.dtype != dtype
+        if not (cast_up or cast_down):
+            return down, up.t(), base_scale
+        resident = up.device == device and down.device == device
         uid = id(up)
         key = (id(down), up._version, down._version, device, dtype)
-        if up.device == device and down.device == device:
+        if resident:
             cached = _cast_cache.get(uid)
             if cached is not None and cached[0]() is up and cached[1] == key:
-                return cached[2], cached[3], cached[4]
-        down_c = down if (down.device == device and down.dtype == dtype) else down.to(device=device, dtype=dtype)
-        up_t = (up if (up.device == device and up.dtype == dtype) else up.to(device=device, dtype=dtype)).t()
-        base_scale = (float(alpha) / down.shape[0]) if alpha is not None else 1.0
-        if up.device == device and down.device == device:
+                return (down if cached[2] is None else cached[2],
+                        up.t() if cached[3] is None else cached[3], base_scale)
+        down_c = down.to(device=device, dtype=dtype) if cast_down else down
+        up_t = up.to(device=device, dtype=dtype).t() if cast_up else up.t()
+        if resident:
             ref = weakref.ref(up, lambda r, u=uid: _evict(u, r))
-            _cast_cache[uid] = (ref, key, down_c, up_t, base_scale)
+            _cast_cache[uid] = (ref, key, down_c if cast_down else None, up_t if cast_up else None)
         return down_c, up_t, base_scale
 
     def _bypass_forward(self, x, *args, **kwargs):

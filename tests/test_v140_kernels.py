@@ -131,8 +131,8 @@ def test_fused_failure_latches_the_fused_paths_off(capsys):
 def _krea2():
     from _patches import krea2_mps as K
     import comfy.ldm.krea2.model as km
-    if not K._orig:
-        K._orig.update({c.__name__: c.forward for c in (km.RMSNorm, km.SwiGLU, km.Attention, km.SingleStreamBlock, km.LastLayer)})
+    for c in (km.RMSNorm, km.SwiGLU, km.Attention, km.SingleStreamBlock, km.LastLayer):
+        K._orig.setdefault(c.__name__, c.forward)
     return K, km
 
 

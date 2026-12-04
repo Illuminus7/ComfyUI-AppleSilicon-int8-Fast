@@ -188,7 +188,7 @@ def test_psutil_vmstat_clamps_nonnegative_free(monkeypatch):
 
 
 @requires_mps
-def test_wan_blockswap_moves_blocks_only_once(monkeypatch):
+def test_wan_blockswap_moves_only_offloaded_blocks_on_every_run(monkeypatch):
     from _patches import wan_blockswap_mps as WB
 
     moved = []
@@ -218,9 +218,15 @@ def test_wan_blockswap_moves_blocks_only_once(monkeypatch):
     WB._patch_wanmodel(fake_mod)
     m = FakeWanModel()
     m(torch.zeros(1))
-    assert len(moved) == 2 and m.blocks_to_swap == 0 and m._asfp8_blocks_moved is True
+    assert len(moved) == 2 and m.blocks_to_swap == 0
     m(torch.zeros(1))
-    assert len(moved) == 2  # second call does not re-move blocks
+    assert len(moved) == 2  # resident blocks are not moved again
+    # the wrapper's sampler calls block_swap() at the start of each run, sending blocks back
+    # to the CPU; the next forward must make them resident again
+    nn.Module.to(m.blocks[1], "cpu")
+    m.blocks_to_swap = 4
+    m(torch.zeros(1))
+    assert len(moved) == 3 and m.blocks[1].w.device.type == "mps" and m.blocks_to_swap == 0
 
 
 # ===========================================================================
@@ -279,6 +285,41 @@ def test_lora_bypass_caches_pair_and_matches_reference():
     del cached_entry, adapter, hook, up_mps, down_mps
     gc.collect()
     assert uid not in LB._cast_cache
+
+
+@requires_mps
+def test_lora_bypass_same_dtype_lora_is_not_kept_alive():
+    """A LoRA already in the compute dtype needs no cast, so nothing is cached, and its weights
+    are freed with the adapter. (Caching up.t() kept up alive through the view's base, so the
+    weakref never fired and every reloaded LoRA stayed in GPU memory.)"""
+    _import_comfy("comfy.weight_adapter.bypass")
+    import gc
+    import weakref
+    from comfy.weight_adapter.bypass import BypassForwardHook
+    from comfy.weight_adapter.lora import LoRAAdapter
+    from _patches import lora_bypass_mps as LB
+
+    LB.install()
+    g = torch.Generator().manual_seed(8)
+    x = torch.randn(2, 16, 64, generator=g).to("mps", torch.bfloat16)
+    base_lin = nn.Linear(64, 128, bias=False).to("mps", torch.bfloat16)
+    up = (torch.randn(128, 8, generator=g) * 0.1).to("mps", torch.bfloat16)
+    down = (torch.randn(8, 64, generator=g) * 0.1).to("mps", torch.bfloat16)
+    adapter = LoRAAdapter("test_lora", (up, down, 4.0, None, None, None))
+    hook = BypassForwardHook(base_lin, adapter, multiplier=0.5)
+    hook.inject()
+    up_live = adapter.weights[0]
+    uid, alive = id(up_live), weakref.ref(up_live)
+    try:
+        out = base_lin(x)
+    finally:
+        hook.eject()
+    ref = base_lin(x).float() + ((x.float() @ down.float().t()) @ up.float().t()) * (4.0 / 8.0 * 0.5)
+    assert _err(out, ref) < 0.01
+    assert uid not in LB._cast_cache
+    del adapter, hook, up_live, up, down
+    gc.collect()
+    assert alive() is None
 
 
 @requires_mps
@@ -697,7 +738,8 @@ def test_conv3d_kt1_multiframe_native_conv2d_matches_ref(stride, groups, dilatio
 def test_krea2_native_bf16_scale_and_write_out_false():
     km = _import_comfy("comfy.ldm.krea2.model")
     from _patches import krea2_mps as K
-    K._orig.setdefault("RMSNorm", km.RMSNorm.forward)
+    for c in (km.RMSNorm, km.SwiGLU, km.Attention, km.SingleStreamBlock, km.LastLayer):
+        K._orig.setdefault(c.__name__, c.forward)
     assert K._verify()
 
     g = torch.Generator().manual_seed(11)

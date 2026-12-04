@@ -96,11 +96,16 @@ def on_first_model_load(fn):
     _first_load.append(fn)
 
 
+# this package's own module name: "_patches" under pytest, but ComfyUI imports the node from its
+# path ("/…/custom_nodes/ComfyUI-AppleSilicon-int8-Fast._patches"), so a literal never matches
+_PKG = __name__.rpartition(".")[0]
+
+
 def _sweep(pairs=None):
     target_pairs = _rebinds if pairs is None else pairs
     for mod in list(sys.modules.values()):
-        mname = getattr(mod, "__name__", "")
-        if mname == "_patches" or mname.startswith("_patches."):
+        mname = getattr(mod, "__name__", None)
+        if isinstance(mname, str) and (mname == _PKG or mname.startswith(_PKG + ".")):
             continue
         try:
             items = list(vars(mod).items())

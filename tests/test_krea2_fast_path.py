@@ -68,8 +68,8 @@ def test_attention_wrapper_falls_back_for_masks(comfy):
 def test_krea2_fused_shaders_match_stock(comfy):
     from _patches import krea2_mps as K
     import comfy.ldm.krea2.model as km
-    if not K._orig:
-        K._orig.update({c.__name__: c.forward for c in (km.RMSNorm, km.SwiGLU, km.Attention, km.SingleStreamBlock, km.LastLayer)})
+    for c in (km.RMSNorm, km.SwiGLU, km.Attention, km.SingleStreamBlock, km.LastLayer):
+        K._orig.setdefault(c.__name__, c.forward)
     assert K._verify()
 
 
@@ -80,8 +80,8 @@ def test_krea2_block_fast_path_matches_stock(comfy):
     import comfy.ldm.krea2.model as km
     import comfy.ops
     from comfy.ldm.flux.layers import EmbedND
-    if not K._orig:
-        K._orig.update({c.__name__: c.forward for c in (km.RMSNorm, km.SwiGLU, km.Attention, km.SingleStreamBlock, km.LastLayer)})
+    for c in (km.RMSNorm, km.SwiGLU, km.Attention, km.SingleStreamBlock, km.LastLayer):
+        K._orig.setdefault(c.__name__, c.forward)
     torch.manual_seed(0)
     blk = km.SingleStreamBlock(512, 4, 4, False, 2, operations=comfy.ops.disable_weight_init)
     for p in blk.parameters():
@@ -105,8 +105,8 @@ def test_krea2_edit_mode_block_matches_stock(comfy, B, tzi):
     import comfy.ldm.krea2.model as km
     import comfy.ops
     from comfy.ldm.flux.layers import EmbedND
-    if not K._orig:
-        K._orig.update({c.__name__: c.forward for c in (km.RMSNorm, km.SwiGLU, km.Attention, km.SingleStreamBlock, km.LastLayer)})
+    for c in (km.RMSNorm, km.SwiGLU, km.Attention, km.SingleStreamBlock, km.LastLayer):
+        K._orig.setdefault(c.__name__, c.forward)
     torch.manual_seed(1)
     blk = km.SingleStreamBlock(512, 4, 4, False, 2, operations=comfy.ops.disable_weight_init)
     for p in blk.parameters():

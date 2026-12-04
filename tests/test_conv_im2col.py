@@ -453,3 +453,115 @@ def test_scatter_drops_extra_buffer(monkeypatch):
     assert out_flat_shape not in s_scatter, s_scatter
     assert final_shape in s_scatter, s_scatter
     assert out.shape == final_shape
+
+
+# ---------------------------------------------------------------------------
+# conv3d routing: stock on torch >= 2.14, autograd always stock
+# ---------------------------------------------------------------------------
+
+def _route_conv3d(monkeypatch, *, stock_fast, env=None, matmul2d=True):
+    """Run a multi-frame 3x3x3 conv3d through the wrapper; return which path took it."""
+    import _patches.conv_im2col_mps as cm
+    from _patches import _caps
+    if env is None:
+        monkeypatch.delenv("ASFP8_CONV_IM2COL", raising=False)
+    else:
+        monkeypatch.setenv("ASFP8_CONV_IM2COL", env)
+    monkeypatch.setattr(cm, "_STOCK_CONV3D_FAST", stock_fast)
+    monkeypatch.setattr(_caps, "has_tensor_ops_matmul2d", lambda: matmul2d)
+    monkeypatch.setattr(cm, "_supported", lambda *a, **k: True)
+    monkeypatch.setattr(cm, "conv_im2col", lambda *a, **k: "im2col")
+    conv3 = cm._make_wrap(lambda *a, **k: "stock", 3)
+    # CPU tensors: the single-frame / kt=1 rewrites only take MPS inputs
+    return conv3(torch.zeros(1, 4, 4, 8, 8), torch.zeros(4, 4, 3, 3, 3), None, 1, (0, 1, 1))
+
+
+def test_conv3d_goes_to_stock_on_fast_torch(monkeypatch):
+    """torch >= 2.14's MPS conv3d beats im2col on every shape, so the default uses it."""
+    assert _route_conv3d(monkeypatch, stock_fast=True) == "stock"
+
+
+def test_conv3d_keeps_im2col_on_older_torch(monkeypatch):
+    """On torch < 2.14 stock MPS conv3d is ~10x slower, so im2col stays the default."""
+    assert _route_conv3d(monkeypatch, stock_fast=False) == "im2col"
+    assert _route_conv3d(monkeypatch, stock_fast=False, matmul2d=False) == "stock"
+
+
+@pytest.mark.parametrize("mode", ["3d", "on", "2d,3d"])
+def test_explicit_mode_forces_conv3d_im2col(monkeypatch, mode):
+    assert _route_conv3d(monkeypatch, stock_fast=True, env=mode) == "im2col"
+
+
+def test_conv2d_routing_ignores_conv3d_version_gate(monkeypatch):
+    """The torch-version gate is about conv3d only; an opted-in conv2d still uses im2col."""
+    import _patches.conv_im2col_mps as cm
+    monkeypatch.setenv("ASFP8_CONV_IM2COL", "2d")
+    monkeypatch.setattr(cm, "_STOCK_CONV3D_FAST", True)
+    assert cm._im2col_allowed(2) is True
+
+
+def test_torch_at_least_parses_versions(monkeypatch):
+    import _patches.conv_im2col_mps as cm
+    for v, want in [("2.13.0", False), ("2.14.0", True), ("2.15.0", True),
+                    ("2.14.0.dev20260101", True), ("2.13.1+cpu", False), ("3.0.0", True)]:
+        monkeypatch.setattr(torch, "__version__", v)
+        assert cm._torch_at_least(2, 14) is want, v
+
+
+@requires_mps
+@pytest.mark.parametrize("rank", [2, 3])
+def test_conv_im2col_keeps_autograd(rank, monkeypatch):
+    """With grad enabled and an operand requiring grad, conv_im2col must hand the call to
+    stock conv: the Metal kernels return tensors without a grad_fn, which would silently
+    drop the gradient (and made a grad-mode VAE decode look leak-free only because the
+    graph was cut at every conv)."""
+    import _patches.conv_im2col_mps as cm
+    torch.manual_seed(0)
+
+    def boom(*a, **k):
+        raise AssertionError("ran the Metal kernel for a call that needs autograd")
+    monkeypatch.setattr(cm, "_conv2d_im2col_checked", boom)
+    monkeypatch.setattr(cm, "_conv3d_im2col_checked", boom)
+    shape = (1, 4, 8, 8) if rank == 2 else (1, 4, 3, 8, 8)
+    wshape = (6, 4, 3, 3) if rank == 2 else (6, 4, 3, 3, 3)
+    x = torch.randn(shape, device="mps", dtype=torch.float32)
+    w = torch.randn(wshape, device="mps", dtype=torch.float32, requires_grad=True)
+    y = cm.conv_im2col(x, w, None, 1, 1)
+    assert y.grad_fn is not None
+    y.sum().backward()
+    assert w.grad is not None and torch.isfinite(w.grad).all()
+
+
+@requires_mps
+def test_conv_im2col_runs_kernel_without_grad(monkeypatch):
+    """requires_grad weights under no_grad / inference_mode (how ComfyUI runs) still
+    take the kernel."""
+    import _patches.conv_im2col_mps as cm
+    monkeypatch.setattr(cm, "_fallback_conv", _boom_fallback, raising=True)
+    x = torch.randn(1, 4, 3, 8, 8, device="mps", dtype=torch.float16)
+    w = torch.randn(6, 4, 3, 3, 3, device="mps", dtype=torch.float16).requires_grad_()
+    for ctx in (torch.no_grad, torch.inference_mode):
+        with ctx():
+            y = cm.conv_im2col(x, w, None, 1, 1)
+        assert y.grad_fn is None
+
+
+def test_tile_rows_stay_under_32bit_index_limit(monkeypatch):
+    """The gather kernels index with a 32-bit thread id; a huge ASFP8_CONV_TILE_MB must
+    not let one tile reach 2^31 elements."""
+    import _patches.conv_im2col_mps as cm
+    monkeypatch.setattr(cm, "_TILE_BYTES", 64 * 1024 ** 3)
+    K = 1024 * 27
+    rows = cm._tile_rows(10 ** 9, K, 2)
+    assert 0 < rows * K <= 2 ** 31 - 1
+    monkeypatch.setattr(cm, "_TILE_BYTES", 384 * 1024 ** 2)
+    assert cm._tile_rows(10, K, 2) == 10                   # small convs stay one tile
+    assert cm._tile_rows(10 ** 9, K, 2) * K * 2 <= 384 * 1024 ** 2
+
+
+def test_im2col_gather_uses_32bit_index_math():
+    """64-bit div/mod per gathered element made the im2col kernels ~3x slower (Wan VAE
+    96ch 4x480x832 conv3d: 230 ms vs 67 ms); numerics tests cannot catch that."""
+    import _patches.conv_im2col_mps as cm
+    for src in (cm._IM2COL_2D_SRC, cm._IM2COL_3D_SRC):
+        assert "/ulong(" not in src and "%ulong(" not in src

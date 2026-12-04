@@ -4,6 +4,14 @@ im2col gather -> NT matmul2d + fused bias, looping over output-pixel tiles so th
 lowered patch buffer stays under ASFP8_CONV_TILE_MB. conv3d is ON by default; conv2d
 is not (stock conv2d is already at roofline). ASFP8_CONV_IM2COL=off kills it, =2d or
 =2d,3d opts conv2d in. Any compile/kernel/shape failure falls back to stock conv.
+
+With ASFP8_CONV_IM2COL unset, multi-frame conv3d goes to stock conv3d on torch >= 2.14,
+whose MPS conv3d is ~10x faster than 2.13's and beats im2col on every shape measured
+(Wan 2.1 VAE decode, 21 frames 480x832, M5 Max: 2.2 s vs 9 s with im2col; on torch 2.13
+im2col still wins, 9 s vs 16 s). Only measured on M5 Max. Setting the variable
+explicitly forces im2col.
+Calls that need autograd (grad enabled and an operand requiring grad) always go to
+stock: the Metal kernels' outputs have no grad_fn.
 """
 
 import torch
@@ -21,6 +29,13 @@ def _tile_mb():
 
 
 _TILE_BYTES = _tile_mb() * 1024 * 1024
+
+# the im2col kernels index with 32-bit thread ids, so one tile holds < 2^31 elements
+_MAX_TILE_ELEMS = 2 ** 31 - 1
+
+
+def _tile_rows(P, K, elsize):
+    return max(1, min(P, _TILE_BYTES // (K * elsize), _MAX_TILE_ELEMS // K))
 
 # operand dtypes the fp32-accumulate matmul2d is verified correct for
 _DT = {
@@ -45,17 +60,18 @@ kernel void im2col_2d(
     const int Cin=int(PRM[1]), H=int(PRM[2]), W=int(PRM[3]), kh=int(PRM[4]), kw=int(PRM[5]);
     const int sH=int(PRM[6]), sW=int(PRM[7]), pH=int(PRM[8]), pW=int(PRM[9]);
     const int Hout=int(PRM[10]), Wout=int(PRM[11]), K=int(PRM[12]), p0=int(PRM[13]), rows=int(PRM[14]);
-    const ulong total = ulong(rows) * ulong(K);
-    const ulong g = ulong(gid);
-    if (g >= total) return;
-    const int r=int(g/ulong(K)), kk=int(g%ulong(K)), pix=p0+r;
+    // 32-bit index math: 64-bit div/mod per element made this gather ~3x slower, and the
+    // host caps rows*K below 2^31 (gid is a 32-bit uint anyway)
+    const uint total = uint(rows) * uint(K);
+    if (gid >= total) return;
+    const int r=int(gid/uint(K)), kk=int(gid%uint(K)), pix=p0+r;
     const int ow=pix%Wout, oh=(pix/Wout)%Hout, n=pix/(Wout*Hout);
     const int kj=kk%kw, ki=(kk/kw)%kh, c=kk/(kh*kw);
     const int ih=oh*sH+ki-pH, iw=ow*sW+kj-pW;
     @T@ v=@T@(0);
     if (ih>=0 && ih<H && iw>=0 && iw<W)
         v = X[(((ulong(n)*Cin + c)*H + ih)*W + iw)];
-    Atile[g]=v;
+    Atile[gid]=v;
 }
 """
 
@@ -194,10 +210,11 @@ kernel void im2col_3d(
     const int pD=int(PRM[11]), pH=int(PRM[12]), pW=int(PRM[13]);
     const int Dout=int(PRM[14]), Hout=int(PRM[15]), Wout=int(PRM[16]);
     const int K=int(PRM[17]), p0=int(PRM[18]), rows=int(PRM[19]);
-    const ulong total = ulong(rows) * ulong(K);
-    const ulong g = ulong(gid);
-    if (g >= total) return;
-    const int r=int(g/ulong(K)), kk=int(g%ulong(K)), pix=p0+r;
+    // 32-bit index math: 64-bit div/mod per element made this gather ~3x slower, and the
+    // host caps rows*K below 2^31 (gid is a 32-bit uint anyway)
+    const uint total = uint(rows) * uint(K);
+    if (gid >= total) return;
+    const int r=int(gid/uint(K)), kk=int(gid%uint(K)), pix=p0+r;
     const int ow=pix%Wout, oh=(pix/Wout)%Hout, od=(pix/(Wout*Hout))%Dout;
     const int n=pix/(Wout*Hout*Dout);
     const int kj=kk%kw, ki=(kk/kw)%kh, kt=(kk/(kw*kh))%kd, c=kk/(kd*kh*kw);
@@ -205,7 +222,7 @@ kernel void im2col_3d(
     @T@ v=@T@(0);
     if (id_>=0 && id_<D && ih>=0 && ih<H && iw>=0 && iw<W)
         v = X[((((ulong(n)*Cin + c)*D + id_)*H + ih)*W + iw)];
-    Atile[g]=v;
+    Atile[gid]=v;
 }
 """
 
@@ -356,10 +373,19 @@ def _fallback_conv(x, weight, bias, stride, padding, dilation, groups):
     return fn(x, weight, bias, stride, padding, dilation, groups)
 
 
+def _needs_autograd(x, weight, bias):
+    """True when the caller is building a graph through this conv. The Metal kernels write
+    into fresh buffers with no grad_fn, so routing such a call to them would silently drop
+    its gradients. ComfyUI runs prompts under inference_mode, where this is always False."""
+    return torch.is_grad_enabled() and (
+        x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad))
+
+
 def conv_im2col(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     # total and never-raising, so direct callers need no guard of their own
     rank = weight.dim() - 2          # 2 -> conv2d, 3 -> conv3d
-    if rank not in (2, 3) or isinstance(padding, str) or not _supported(x, weight, dilation, groups, x.dtype):
+    if (rank not in (2, 3) or isinstance(padding, str) or _needs_autograd(x, weight, bias)
+            or not _supported(x, weight, dilation, groups, x.dtype)):
         return _fallback_conv(x, weight, bias, stride, padding, dilation, groups)
     try:
         if rank == 2:
@@ -388,7 +414,7 @@ def _conv2d_im2col_checked(x, weight, bias, stride, padding, dilation, groups):
     xc = x.contiguous()
     Wmat = weight.reshape(Cout, K).contiguous()
     bias_f = _prep_bias(bias, x.device)
-    tile_p = max(1, min(P, _TILE_BYTES // (K * x.element_size())))
+    tile_p = _tile_rows(P, K, x.element_size())
     A_tile = torch.empty(tile_p, K, device=x.device, dtype=x.dtype)
     if _scatter_on():
         out = torch.empty(N, Cout, Hout, Wout, device=x.device, dtype=x.dtype)
@@ -425,7 +451,7 @@ def _conv3d_im2col_checked(x, weight, bias, stride, padding, dilation, groups):
     xc = x.contiguous()
     Wmat = weight.reshape(Cout, K).contiguous()
     bias_f = _prep_bias(bias, x.device)
-    tile_p = max(1, min(P, _TILE_BYTES // (K * x.element_size())))
+    tile_p = _tile_rows(P, K, x.element_size())
     A_tile = torch.empty(tile_p, K, device=x.device, dtype=x.dtype)
     if _scatter_on():
         out = torch.empty(N, Cout, Dout, Hout, Wout, device=x.device, dtype=x.dtype)
@@ -463,9 +489,25 @@ def _mode():
     return _env.get("ASFP8_CONV_IM2COL", "3d").strip().lower()
 
 
-def _im2col_allowed():
+def _torch_at_least(major, minor):
+    # numeric major.minor, so 2.14 nightlies (2.14.0.devYYYYMMDD) count as 2.14
+    try:
+        parts = str(torch.__version__).split("+")[0].split(".")
+        return (int(parts[0]), int(parts[1])) >= (major, minor)
+    except Exception:
+        return False
+
+
+# torch 2.14 made MPS conv3d ~10x faster in every dtype (Wan VAE 96ch 4x480x832 3x3x3 bf16:
+# 88 ms on 2.13, 9 ms on 2.14/2.15, im2col 67 ms), so stock beats im2col there
+_STOCK_CONV3D_FAST = _torch_at_least(2, 14)
+
+
+def _im2col_allowed(rank=3):
     if _env.get("ASFP8_CONV_IM2COL") is not None:
-        return True
+        return True       # explicit mode: im2col even where stock is faster
+    if rank == 3 and _STOCK_CONV3D_FAST:
+        return False
     from . import _caps
     return _caps.has_tensor_ops_matmul2d()
 
@@ -525,7 +567,7 @@ def _make_wrap(orig, rank):
                     return _single_frame_conv3d(x, weight, bias, stride, padding, dilation, groups)
                 if weight.shape[2] == 1 and x.shape[2] > 0:
                     return _kt1_conv3d(x, weight, bias, stride, padding, dilation, groups)
-            if (weight.dim() - 2 == rank and _im2col_allowed()
+            if (weight.dim() - 2 == rank and _im2col_allowed(rank)
                     and _supported(x, weight, dilation, groups, x.dtype)):
                 return conv_im2col(x, weight, bias, stride, padding, dilation, groups)
         except Exception as e:
@@ -550,5 +592,9 @@ def install():
     if 3 in want and 3 not in _installed_ranks:
         F.conv3d = _make_wrap(_orig_conv3d, 3)
         _installed_ranks.add(3)
+    # not _im2col_allowed(): that runs the matmul2d self-check, which stays lazy
+    stock3d = (3 in _installed_ranks and _STOCK_CONV3D_FAST
+               and _env.get("ASFP8_CONV_IM2COL") is None)
     print(f"{TAG} conv im2col+matmul2d active on MPS (ranks={sorted(_installed_ranks)}, "
-          f"tile={_TILE_BYTES // 1024**2}MB).")
+          f"tile={_TILE_BYTES // 1024**2}MB"
+          + (f"; multi-frame conv3d uses stock, faster on torch {torch.__version__})." if stock3d else ")."))

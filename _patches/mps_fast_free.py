@@ -36,6 +36,12 @@ def _drop(mm):
     refs = []
     for lm in loaded:
         if lm.model is not None:
+            eng = getattr(lm.model, "stream_engine", None)
+            if eng is not None:
+                try:
+                    eng.deactivate(release_arena=True)
+                except Exception:
+                    pass
             refs.append(weakref.ref(lm.model))
         if lm.model_finalizer is not None:
             lm.model_finalizer.detach()

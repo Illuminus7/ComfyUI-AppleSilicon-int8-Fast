@@ -100,3 +100,78 @@ def test_other_devices_and_the_off_switch(mm, monkeypatch):
     sys.modules["comfy"].model_management = plain
     mps_orphan_gc.install()
     assert plain.free_memory is orig
+
+
+@requires_mps
+def test_incoming_shared_vram_model_does_not_poison_baseline(mm, monkeypatch):
+    """On VRAMState.SHARED, a freshly loaded model sits on MPS before load_models_gpu registers
+    it in current_loaded_models. It must not poison _baseline and suppress GC when later dropped."""
+    mm.current_loaded_models = []
+    state = {"held": 14 * GIB, "collections": 0, "after": 14 * GIB}
+    monkeypatch.setattr(torch.mps, "current_allocated_memory", lambda: state["held"])
+
+    def collect():
+        state["collections"] += 1
+        state["held"] = state["after"]
+        return 0
+
+    monkeypatch.setattr(gc, "collect", collect)
+
+    def fake_load_models_gpu(models, *a, **k):
+        mm.free_memory(15 * GIB, torch.device("mps"))
+        for m in models:
+            mm.current_loaded_models.append(
+                types.SimpleNamespace(device=torch.device("mps"), model=m)
+            )
+
+    mm.load_models_gpu = fake_load_models_gpu
+    mps_orphan_gc.install()
+
+    incoming = types.SimpleNamespace(
+        loaded_size=lambda: 0,
+        model_size=lambda: 14 * GIB,
+        current_loaded_device=lambda: torch.device("mps"),
+        model_patches_models=lambda: [],
+    )
+    mm.load_models_gpu([incoming])
+    # Incoming model accounted for -> zero wasted GC, _baseline stays 0
+    assert state["collections"] == 0
+    assert mps_orphan_gc._baseline == 0
+
+    # Later the model is dropped leaving 8.3 GiB of cyclic QuantizedTensor garbage on MPS
+    mm.current_loaded_models = []
+    state["held"] = int(8.3 * GIB)
+    state["after"] = 0
+    mm.free_memory(1e30, torch.device("mps"))
+    assert state["collections"] == 1
+    assert state["held"] == 0
+
+
+@requires_mps
+def test_baseline_drop_still_collects_remaining_orphan_garbage(mm, monkeypatch):
+    """If a large live baseline shrinks by >= _THRESHOLD while leaving >= _THRESHOLD behind,
+    re-collect instead of silently clamping _baseline to the leaked amount."""
+    mm.current_loaded_models = []
+    state = {"held": 14 * GIB, "collections": 0, "after": 14 * GIB}
+    monkeypatch.setattr(torch.mps, "current_allocated_memory", lambda: state["held"])
+
+    def collect():
+        state["collections"] += 1
+        state["held"] = state["after"]
+        return 0
+
+    monkeypatch.setattr(gc, "collect", collect)
+    mps_orphan_gc.install()
+
+    # Live uncollectable 14 GiB sets _baseline = 14 GiB
+    mm.free_memory(GIB, torch.device("mps"))
+    assert state["collections"] == 1
+    assert mps_orphan_gc._baseline == 14 * GIB
+
+    # Live allocation replaced by 8.3 GiB of collectable cyclic garbage
+    state["held"] = int(8.3 * GIB)
+    state["after"] = 0
+    mm.free_memory(GIB, torch.device("mps"))
+    assert state["collections"] == 2
+    assert state["held"] == 0
+    assert mps_orphan_gc._baseline == 0

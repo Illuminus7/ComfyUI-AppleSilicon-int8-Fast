@@ -288,6 +288,43 @@ def test_lora_bypass_caches_pair_and_matches_reference():
 
 
 @requires_mps
+def test_lora_bypass_handles_inference_mode_lora_weights():
+    """The model streamer loads LoRAs under torch.inference_mode, and an inference tensor has
+    no version counter: reading up._version for the cast-cache key raised "Inference tensors
+    do not track version counter" at the first step (MiniMax H3 ref2va with a bypass LoRA)."""
+    _import_comfy("comfy.weight_adapter.bypass")
+    from comfy.weight_adapter.bypass import BypassForwardHook
+    from comfy.weight_adapter.lora import LoRAAdapter
+    from _patches import lora_bypass_mps as LB
+
+    LB.install()
+    g = torch.Generator().manual_seed(9)
+    x = torch.randn(2, 16, 64, generator=g).to("mps", torch.bfloat16)
+    base_lin = nn.Linear(64, 128, bias=False).to("mps", torch.bfloat16)
+    up_cpu = torch.randn(128, 8, generator=g) * 0.1
+    down_cpu = torch.randn(8, 64, generator=g) * 0.1
+    adapter = LoRAAdapter("test_lora", (up_cpu, down_cpu, 4.0, None, None, None))
+    hook = BypassForwardHook(base_lin, adapter, multiplier=0.75)
+    hook.inject()
+    with torch.inference_mode():  # float32 LoRA, bfloat16 compute: takes the cached-cast path
+        up = up_cpu.to("mps", torch.float32)
+        down = down_cpu.to("mps", torch.float32)
+    assert up.is_inference() and down.is_inference()
+    adapter.weights = (up, down, *adapter.weights[2:])
+    try:
+        with torch.inference_mode():
+            out1 = base_lin(x)
+            cached = LB._cast_cache[id(up)]
+            out2 = base_lin(x)
+            assert LB._cast_cache[id(up)][2].data_ptr() == cached[2].data_ptr()  # cast reused
+    finally:
+        hook.eject()
+        LB._cast_cache.pop(id(up), None)
+    ref = base_lin(x).float() + ((x.float() @ down_cpu.to("mps").t()) @ up_cpu.to("mps").t()) * (4.0 / 8.0 * 0.75)
+    assert _err(out1, ref) < 0.01 and torch.equal(out1, out2)
+
+
+@requires_mps
 def test_lora_bypass_same_dtype_lora_is_not_kept_alive():
     """A LoRA already in the compute dtype needs no cast, so nothing is cached, and its weights
     are freed with the adapter. (Caching up.t() kept up alive through the view's base, so the

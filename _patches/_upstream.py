@@ -40,6 +40,7 @@ KNOWN = {
     "comfy.ops:cast_bias_weight": {'3087124193c2f60a', '6a143417babde174', 'fd9c0e228996d393'},
     "comfy.ops:mixed_precision_ops.<locals>.MixedPrecisionOps.Linear.forward": {'7983e1c0c6d27aca'},
     "comfy.weight_adapter.bypass:BypassForwardHook._bypass_forward": {'197b0d1c951fa50c'},
+    "comfy.model_patcher:ModelPatcher.patch_weight_to_device": {'485f8d9f8b398639'},
     "comfy.float:stochastic_rounding": {'b51c5bee718bdae2'},
     "comfy.ldm.lightricks.model:CrossAttention.forward": {'c26b589aac094189'},
     "comfy.ldm.lightricks.av_model:BasicAVTransformerBlock.forward": {'69b8bdf2e14ae6e8'},

@@ -24,6 +24,12 @@ _installed = False
 _cast_cache = {}
 
 
+def _version(t):
+    """t._version, or -1 for an inference tensor (made under torch.inference_mode, as the
+    model streamer loads LoRAs), which has no version counter: reading it raises."""
+    return -1 if t.is_inference() else t._version
+
+
 def _evict(uid, ref):
     entry = _cast_cache.get(uid)
     if entry is not None and entry[0] is ref:
@@ -60,7 +66,7 @@ def install():
             return down, up.t(), base_scale
         resident = up.device == device and down.device == device
         uid = id(up)
-        key = (id(down), up._version, down._version, device, dtype)
+        key = (id(down), _version(up), _version(down), device, dtype)
         if resident:
             cached = _cast_cache.get(uid)
             if cached is not None and cached[0]() is up and cached[1] == key:

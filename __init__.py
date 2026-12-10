@@ -4,7 +4,7 @@ ComfyUI imports this at startup and each patch installs itself, staying inert wh
 isn't needed. See README.md for the patch list. MIT licensed.
 """
 
-__version__ = "2.0-beta"
+__version__ = "2.0.0"
 
 # ComfyUI looks for these on every custom node; the patches below are side effects only.
 NODE_CLASS_MAPPINGS = {}

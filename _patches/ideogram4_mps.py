@@ -26,8 +26,10 @@ above; ASFP8_ATTENTION=off restores the stock estimate along with stock attentio
 """
 
 import sys
+import weakref
 
 import torch
+import torch.nn.functional as F
 
 from .int8_linear_kernel_mps import (
     ROWQ_MSL,
@@ -42,8 +44,10 @@ from .int8_linear_kernel_mps import (
 TAG = "[AppleSilicon-int8-Fast/ideogram4]"
 
 _installed = False
+_att_fast_ok = False
 _orig = {}
 _libs = {}
+_llm_cond_cache = weakref.WeakKeyDictionary()
 
 _SUFFIX = {torch.bfloat16: "bf16", torch.float16: "f16"}
 _MSL_TYPES = {torch.bfloat16: ("bf16", "bfloat"), torch.float16: ("f16", "half")}
@@ -213,6 +217,122 @@ inline void swiglu2_impl(const device T* a, const device T* b, device T* out, de
   if (MODE != 2) rowq_buf_write<MODE == 0, NSG, MAXG>(buf, q + base, qs + row, F, amax, sg, lane, red);
 }
 
+// Fused QKV split + per-head RMSNorm (Q, K) + split-half MRoPE (Q, K) + contiguous BHLD write +
+// optional Q Sylvester-Walsh H_256 + per-row int8 quantize (bit-identical to attention_mps quant8_d256).
+// qkv: [B, L, 3, H, 256] contiguous; freqs: [Bf, L, 1, 128, 2, 2] contiguous fp32 (Bf == 1 or B).
+// Outputs are contiguous [B, H, L, 256]; qs_out is [B, H, L] fp32.
+template <typename T, bool Q8, int NSG>
+inline void qkv_rms_rope_bhld_impl(
+    const device T* qkv, const device float* freqs,
+    const device T* qwt, const device float* qwf, uint qw32,
+    const device T* kwt, const device float* kwf, uint kw32,
+    device T* q_out, device int8_t* q8_out, device float* qs_out,
+    device T* k_out, device T* v_out,
+    uint L, uint H, uint Bf, float eps_q, float eps_k,
+    uint bl, uint sg, uint lane) {
+  const uint b = bl / L, l = bl % L;
+  const uint bf = (Bf == 1) ? 0 : b;
+  const uint d_off = lane * 8;
+
+  float qw[8], kw[8];
+  ldw<T>(qwt, qwf, qw32, d_off, qw);
+  ldw<T>(kwt, kwf, kw32, d_off, kw);
+  const float4 qw0 = float4(qw[0], qw[1], qw[2], qw[3]);
+  const float4 qw1 = float4(qw[4], qw[5], qw[6], qw[7]);
+  const float4 kw0 = float4(kw[0], kw[1], kw[2], kw[3]);
+  const float4 kw1 = float4(kw[4], kw[5], kw[6], kw[7]);
+
+  const bool lo = (lane < 16);
+  const device float4* fp = (const device float4*)(freqs + (ulong(bf) * L + l) * 512 + ((lane & 15) * 8) * 4);
+  float4 r_self0, r_self1, r_pair0, r_pair1;
+  {
+    const float4 f0 = fp[0], f1 = fp[1], f2 = fp[2], f3 = fp[3];
+    const float4 f4 = fp[4], f5 = fp[5], f6 = fp[6], f7 = fp[7];
+    if (lo) {
+      r_self0 = float4(f0.x, f1.x, f2.x, f3.x);
+      r_pair0 = float4(f0.y, f1.y, f2.y, f3.y);
+      r_self1 = float4(f4.x, f5.x, f6.x, f7.x);
+      r_pair1 = float4(f4.y, f5.y, f6.y, f7.y);
+    } else {
+      r_self0 = float4(f0.w, f1.w, f2.w, f3.w);
+      r_pair0 = float4(f0.z, f1.z, f2.z, f3.z);
+      r_self1 = float4(f4.w, f5.w, f6.w, f7.w);
+      r_pair1 = float4(f4.z, f5.z, f6.z, f7.z);
+    }
+  }
+
+  const ulong qkv_tok = ulong(bl) * 3 * H * 256;
+  const ulong k_off_tok = ulong(H) * 256;
+  const ulong v_off_tok = ulong(2) * H * 256;
+
+  for (uint h = sg; h < H; h += NSG) {
+    const ulong dst_row = (ulong(b) * H + h) * L + l;
+    const ulong dst_off = dst_row * 256 + d_off;
+
+    {
+      const device vec<T, 4>* qp = (const device vec<T, 4>*)(qkv + qkv_tok + ulong(h) * 256 + d_off);
+      float4 v0 = float4(qp[0]), v1 = float4(qp[1]);
+      const float ss = simd_sum(dot(v0, v0) + dot(v1, v1));
+      const float inv = rsqrt(ss * (1.0f / 256.0f) + eps_q);
+      v0 = v0 * inv * qw0;
+      v1 = v1 * inv * qw1;
+      const float4 p0 = simd_shuffle_xor(v0, ushort(16));
+      const float4 p1 = simd_shuffle_xor(v1, ushort(16));
+      const vec<T, 4> t0 = vec<T, 4>(r_self0 * v0 + r_pair0 * p0);
+      const vec<T, 4> t1 = vec<T, 4>(r_self1 * v1 + r_pair1 * p1);
+      if constexpr (!Q8) {
+        device vec<T, 4>* op = (device vec<T, 4>*)(q_out + dst_off);
+        op[0] = t0;
+        op[1] = t1;
+      } else {
+        float4 u0 = float4(t0), u1 = float4(t1);
+        const float a0 = u0.x + u0.y, a1 = u0.x - u0.y, a2 = u0.z + u0.w, a3 = u0.z - u0.w;
+        u0 = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+        const float b0 = u1.x + u1.y, b1 = u1.x - u1.y, b2 = u1.z + u1.w, b3 = u1.z - u1.w;
+        u1 = float4(b0 + b2, b1 + b3, b0 - b2, b1 - b3);
+        const float4 h0 = u0 + u1, h1 = u0 - u1;
+        u0 = h0; u1 = h1;
+        #pragma clang loop unroll(full)
+        for (ushort s = 1; s < 32; s <<= 1) {
+          const float4 o0 = simd_shuffle_xor(u0, s);
+          const float4 o1 = simd_shuffle_xor(u1, s);
+          u0 = (lane & s) ? (o0 - u0) : (u0 + o0);
+          u1 = (lane & s) ? (o1 - u1) : (u1 + o1);
+        }
+        const float4 av = max(fabs(u0), fabs(u1));
+        const float amax = simd_max(max(max(av.x, av.y), max(av.z, av.w)));
+        const float rsq = 0.0625f;
+        const float s = max(amax * rsq / 127.0f, 1e-30f), qinv = rsq / s;
+        if (lane == 0) qs_out[dst_row] = s;
+        device char4* op = (device char4*)(q8_out + dst_off);
+        op[0] = char4(clamp(rint(u0 * qinv), -127.0f, 127.0f));
+        op[1] = char4(clamp(rint(u1 * qinv), -127.0f, 127.0f));
+      }
+    }
+
+    {
+      const device vec<T, 4>* kp = (const device vec<T, 4>*)(qkv + qkv_tok + k_off_tok + ulong(h) * 256 + d_off);
+      float4 v0 = float4(kp[0]), v1 = float4(kp[1]);
+      const float ss = simd_sum(dot(v0, v0) + dot(v1, v1));
+      const float inv = rsqrt(ss * (1.0f / 256.0f) + eps_k);
+      v0 = v0 * inv * kw0;
+      v1 = v1 * inv * kw1;
+      const float4 p0 = simd_shuffle_xor(v0, ushort(16));
+      const float4 p1 = simd_shuffle_xor(v1, ushort(16));
+      device vec<T, 4>* op = (device vec<T, 4>*)(k_out + dst_off);
+      op[0] = vec<T, 4>(r_self0 * v0 + r_pair0 * p0);
+      op[1] = vec<T, 4>(r_self1 * v1 + r_pair1 * p1);
+    }
+
+    {
+      const device vec<T, 4>* vp = (const device vec<T, 4>*)(qkv + qkv_tok + v_off_tok + ulong(h) * 256 + d_off);
+      device vec<T, 4>* op = (device vec<T, 4>*)(v_out + dst_off);
+      op[0] = vp[0];
+      op[1] = vp[1];
+    }
+  }
+}
+
 #define TG_ARGS uint row [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
                 uint lane [[thread_index_in_simdgroup]]
 
@@ -256,7 +376,31 @@ K_GRES(S, T, r, 0, NSG, gres_norm_scale, true) K_GRES(S, T, n, 1, NSG, gres_norm
 K_GRES(S, T, x, 2, NSG, gres_norm_scale, true) K_GRES(S, T, x, 2, NSG, gres, false) \
 K_SWIGLU2(S, T, r, 0, NSG) K_SWIGLU2(S, T, n, 1, NSG) K_SWIGLU2(S, T, x, 2, NSG)
 
-#define K_TYPE(S, T) K_ALL_MODES(S, T, 8) K_ALL_MODES(S, T, 16)
+#define K_QKV_ROPE(S, T) \
+kernel void qkv_rms_rope_bhld_##S( \
+    const device T* qkv [[buffer(0)]], const device float* freqs [[buffer(1)]], \
+    const device T* qwt [[buffer(2)]], const device float* qwf [[buffer(3)]], constant uint& qw32 [[buffer(4)]], \
+    const device T* kwt [[buffer(5)]], const device float* kwf [[buffer(6)]], constant uint& kw32 [[buffer(7)]], \
+    device T* q_out [[buffer(8)]], device int8_t* q8_out [[buffer(9)]], device float* qs_out [[buffer(10)]], \
+    device T* k_out [[buffer(11)]], device T* v_out [[buffer(12)]], \
+    constant uint& L [[buffer(13)]], constant uint& H [[buffer(14)]], constant uint& Bf [[buffer(15)]], \
+    constant float& eps_q [[buffer(16)]], constant float& eps_k [[buffer(17)]], TG_ARGS) { \
+  qkv_rms_rope_bhld_impl<T, false, 6>(qkv, freqs, qwt, qwf, qw32, kwt, kwf, kw32, q_out, q8_out, qs_out, \
+                                      k_out, v_out, L, H, Bf, eps_q, eps_k, row, sg, lane); \
+} \
+kernel void qkv_rms_rope_bhld_q8_##S( \
+    const device T* qkv [[buffer(0)]], const device float* freqs [[buffer(1)]], \
+    const device T* qwt [[buffer(2)]], const device float* qwf [[buffer(3)]], constant uint& qw32 [[buffer(4)]], \
+    const device T* kwt [[buffer(5)]], const device float* kwf [[buffer(6)]], constant uint& kw32 [[buffer(7)]], \
+    device T* q_out [[buffer(8)]], device int8_t* q8_out [[buffer(9)]], device float* qs_out [[buffer(10)]], \
+    device T* k_out [[buffer(11)]], device T* v_out [[buffer(12)]], \
+    constant uint& L [[buffer(13)]], constant uint& H [[buffer(14)]], constant uint& Bf [[buffer(15)]], \
+    constant float& eps_q [[buffer(16)]], constant float& eps_k [[buffer(17)]], TG_ARGS) { \
+  qkv_rms_rope_bhld_impl<T, true, 6>(qkv, freqs, qwt, qwf, qw32, kwt, kwf, kw32, q_out, q8_out, qs_out, \
+                                     k_out, v_out, L, H, Bf, eps_q, eps_k, row, sg, lane); \
+}
+
+#define K_TYPE(S, T) K_ALL_MODES(S, T, 8) K_ALL_MODES(S, T, 16) K_QKV_ROPE(S, T)
 """
 
 
@@ -345,6 +489,32 @@ def _swiglu2(a, b, convrot, write_out=True):
     return (out if write_out else None), (None if convrot is None else (convrot, q, qs))
 
 
+def _qkv_rms_rope_bhld(qkv, B, L, H, norm_q, norm_k, freqs_cis, quant_q=False):
+    """qkv contiguous [B*L, 3*H*256] or [B, L, 3, H, 256] -> contiguous BHLD [B, H, L, 256]:
+    quant_q=False -> (q, k, v); quant_q=True -> (q8, qs, k, v)."""
+    dev, dt = qkv.device, qkv.dtype
+    qwt, qwf, qw32 = _norm_weight(norm_q, qkv)
+    kwt, kwf, kw32 = _norm_weight(norm_k, qkv)
+    k_out = torch.empty(B, H, L, 256, device=dev, dtype=dt)
+    v_out = torch.empty(B, H, L, 256, device=dev, dtype=dt)
+    Bf = freqs_cis.shape[0]
+    eq, ek = _eps(norm_q, qkv), _eps(norm_k, qkv)
+    if quant_q:
+        q8_out = torch.empty(B, H, L, 256, device=dev, dtype=torch.int8)
+        qs_out = torch.empty(B, H, L, device=dev, dtype=torch.float32)
+        getattr(_lib(dt), f"qkv_rms_rope_bhld_q8_{_SUFFIX[dt]}")(
+            qkv, freqs_cis, qwt, qwf, qw32, kwt, kwf, kw32,
+            qkv, q8_out, qs_out, k_out, v_out,
+            L, H, Bf, eq, ek, threads=(B * L * 192, 1, 1), group_size=(192, 1, 1))
+        return q8_out, qs_out, k_out, v_out
+    q_out = torch.empty(B, H, L, 256, device=dev, dtype=dt)
+    getattr(_lib(dt), f"qkv_rms_rope_bhld_{_SUFFIX[dt]}")(
+        qkv, freqs_cis, qwt, qwf, qw32, kwt, kwf, kw32,
+        q_out, qkv, qkv, k_out, v_out,
+        L, H, Bf, eq, ek, threads=(B * L * 192, 1, 1), group_size=(192, 1, 1))
+    return q_out, k_out, v_out
+
+
 def _ready():
     from . import _caps
     r = _caps._kernel_ready.get("ideogram4")
@@ -422,15 +592,147 @@ def _verify():
                     if quantize:
                         qr, sr = I._quantize_activation(out, convrot)
                         ok &= torch.equal(qc[1], qr) and torch.equal(qc[2], sr)
+    # Verify qkv_rms_rope_bhld (both bf16 and fused Q8 Sylvester-Walsh H_256)
+    H2 = torch.tensor([[1.0, 1.0], [1.0, -1.0]])
+    H256 = H2
+    for _ in range(7):
+        H256 = torch.kron(H256, H2)
+    H256 = H256 * 0.0625
+    for B, L, H, Bf in ((2, 7, 4, 1), (2, 5, 18, 2)):
+        qkv = (torch.randn(B, L, 3, H, 256, generator=g) * 2).to(dev, dt)
+        ang = torch.randn(Bf, L, 1, 128, generator=g)
+        c, s = torch.cos(ang), torch.sin(ang)
+        fc = torch.stack((c, -s, s, c), dim=-1).reshape(Bf, L, 1, 128, 2, 2).contiguous().to(dev)
+        qw = _Norm((torch.randn(256, generator=g) * 0.2 + 1).to(dev, dt), 1e-5)
+        kw = _Norm((torch.randn(256, generator=g) * 0.2 + 1).to(dev, torch.float32), 1e-5)
+        q_got, k_got, v_got = _qkv_rms_rope_bhld(qkv.reshape(B * L, -1), B, L, H, qw, kw, fc, quant_q=False)
+        q8_got, qs_got, k_got2, v_got2 = _qkv_rms_rope_bhld(qkv.reshape(B * L, -1), B, L, H, qw, kw, fc, quant_q=True)
+        ok &= torch.equal(k_got, k_got2) and torch.equal(v_got, v_got2)
+        q_in, k_in, v_in = qkv.cpu().unbind(dim=2)
+        ok &= torch.equal(v_got.cpu(), v_in.transpose(1, 2).contiguous())
+        fc_c = fc.cpu()
+        for got, raw, nrm in ((q_got, q_in, qw), (k_got, k_in, kw)):
+            xn = F.rms_norm(raw.float(), (256,), nrm.weight.cpu().float(), nrm.eps)
+            xlo, xhi = xn[..., :128], xn[..., 128:]
+            olo = fc_c[..., 0, 0] * xlo + fc_c[..., 0, 1] * xhi
+            ohi = fc_c[..., 1, 0] * xlo + fc_c[..., 1, 1] * xhi
+            want = torch.cat((olo, ohi), dim=-1).transpose(1, 2)
+            ok &= rel(got, want) < 5e-3
+        # Check Q8 against Sylvester-Walsh H_256 on the written q_got
+        q_rot = q_got.cpu().float() @ H256.T
+        ref_qs = (q_rot.abs().amax(dim=-1) / 127.0).clamp_min(1e-30)
+        ref_q8 = torch.round(q_rot / ref_qs.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+        ok &= ((qs_got.cpu() - ref_qs).abs().max() / ref_qs.abs().max()).item() < 1e-5
+        ok &= (q8_got.cpu().int() - ref_q8.int()).abs().max().item() <= 1
     if not ok:
         print(f"{TAG} self-check mismatch; using the stock Ideogram 4 block.")
     return bool(ok)
 
 
-def _norm_ok(norm, x):
+def _norm_ok(norm, x, dim=None):
     w = getattr(norm, "weight", None)
-    return (w is not None and w.numel() == x.shape[-1] and w.device == x.device
+    want = x.shape[-1] if dim is None else dim
+    return (w is not None and w.numel() == want and w.device == x.device
             and not getattr(norm, "weight_function", None) and not getattr(norm, "bias_function", None))
+
+
+class _KeyValidMask:
+    """Lightweight 1D key-padding mask carrier for Ideogram 4/4.6 padded text batches.
+    Valid tokens only attend to valid keys (kvalid == 1), matching stock block-diagonal segment
+    masking on all valid tokens (including all image tokens returned by _backbone) without
+    materializing a [B, 1, L, L] dense mask. Lazily builds the exact stock mask on fallback."""
+    __slots__ = ("kvalid", "L_text", "text_mask", "dtype", "_dense")
+
+    def __init__(self, kvalid, L_text, text_mask, dtype):
+        self.kvalid = kvalid
+        self.L_text = L_text
+        self.text_mask = text_mask
+        self.dtype = dtype
+        self._dense = None
+
+    def dense(self):
+        if self._dense is None:
+            B, L = self.kvalid.shape
+            dev = self.kvalid.device
+            segment_ids = torch.ones(B, L, dtype=torch.long, device=dev)
+            segment_ids[:, :self.L_text][self.text_mask[..., 0] == 0] = -1
+            m = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
+            self._dense = torch.zeros_like(m, dtype=self.dtype).masked_fill_(~m, -torch.finfo(self.dtype).max)
+        return self._dense
+
+
+def _att_eligible(att, x, attn_mask, freqs_cis, transformer_options):
+    if not _att_fast_ok:
+        return False
+    from . import attention_mps as A
+    if not A._installed:
+        return False
+    if (type(att).forward is not _orig.get("att") or "forward" in att.__dict__
+            or att._forward_hooks or att._forward_pre_hooks):
+        return False
+    B, L, D = x.shape
+    if att.head_dim != 256 or att.hidden_size != D or att.num_heads * 256 != D:
+        return False
+    if getattr(att.comfy_attention, "function", None) is not None:
+        return False
+    if transformer_options and "optimized_attention_override" in transformer_options:
+        return False
+    import comfy.ldm.modules.attention as comfy_attn
+    if comfy_attn.get_attn_precision(None, x.dtype) == torch.float32:
+        return False
+    if getattr(comfy_attn.optimized_attention_masked, "container_function", None) is not None:
+        return False
+    if not (_norm_ok(att.norm_q, x, 256) and _norm_ok(att.norm_k, x, 256)):
+        return False
+    if not (freqs_cis is not None and freqs_cis.device == x.device and freqs_cis.dtype == torch.float32
+            and freqs_cis.is_contiguous() and freqs_cis.dim() == 6
+            and freqs_cis.shape[0] in (1, B) and freqs_cis.shape[1] == L
+            and freqs_cis.shape[2] == 1 and freqs_cis.shape[3] == 128
+            and freqs_cis.shape[4] == 2 and freqs_cis.shape[5] == 2):
+        return False
+    if attn_mask is not None and not isinstance(attn_mask, _KeyValidMask):
+        return False
+    if not A._cap_ready("attention_d256", lambda: A._verify(256)):
+        return False
+    if isinstance(attn_mask, _KeyValidMask) and not hasattr(A._libs.get(256), f"attn_{_SUFFIX[x.dtype]}_kpad"):
+        return False
+    return True
+
+
+def _fused_attn(x2, B, L, D, norm1, s_msa, att, attn_mask, freqs_cis):
+    from . import attention_mps as A
+    d_qkv = _direct(x2, att.qkv)
+    if d_qkv is not None:
+        _, q_act = _norm_scale(x2, norm1, s_msa, L, d_qkv[3], write_out=False)
+        qkv = _int8_linear_from_q(q_act[1], q_act[2], d_qkv[0], d_qkv[1], d_qkv[2], (B * L,), x2.dtype)
+        del q_act
+    else:
+        h, q_act = _norm_scale(x2, norm1, s_msa, L, quant_target(x2, att.qkv), write_out=True)
+        h3 = h.view(B, L, D)
+        with shared_activation(h3, q_act):
+            qkv = att.qkv(h3)
+        del h, h3, q_act
+    if not qkv.is_contiguous():
+        qkv = qkv.contiguous()
+
+    H = att.num_heads
+    kvalid = attn_mask.kvalid if isinstance(attn_mask, _KeyValidMask) else None
+    full_prec = not A.int8_allowed_by(getattr(att.comfy_attention, "config", None))
+    use_i8 = A.will_use_i8(H, L, H, L, 256, full_precision=full_prec, fused_q=True)
+    if use_i8 and kvalid is not None and not hasattr(A._libs_i8.get(256), f"attn_qk8_{_SUFFIX[x2.dtype]}_kpad"):
+        use_i8 = False
+
+    if use_i8:
+        q8, qs, k, v = _qkv_rms_rope_bhld(qkv, B, L, H, att.norm_q, att.norm_k, freqs_cis, quant_q=True)
+        del qkv
+        o = A._flash_i8_from_q(q8, qs, k, v, 256 ** -0.5, kvalid=kvalid)
+        del q8, qs, k, v
+    else:
+        q, k, v = _qkv_rms_rope_bhld(qkv, B, L, H, att.norm_q, att.norm_k, freqs_cis, quant_q=False)
+        del qkv
+        o = A._flash_bf16(q, k, v, 256 ** -0.5, kvalid=kvalid)
+        del q, k, v
+    return att.o(o.view(B, L, D))
 
 
 def _eligible(self, x, adaln_input):
@@ -459,11 +761,15 @@ def _block_forward(self, x, attn_mask, freqs_cis, adaln_input, transformer_optio
     import comfy.model_management
     if (comfy.model_management.in_training or not fused_ok() or not _eligible(self, x, adaln_input)
             or not _ready()):
+        if isinstance(attn_mask, _KeyValidMask):
+            attn_mask = attn_mask.dense()
         return _orig["block"](self, x, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
     try:
         return _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options)
     except Exception as e:
         fused_failed("Ideogram 4 block", e)
+        if isinstance(attn_mask, _KeyValidMask):
+            attn_mask = attn_mask.dense()
         return _orig["block"](self, x, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
 
 
@@ -475,13 +781,17 @@ def _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options
     s_msa, g_msa = (1.0 + m[:, 0]).contiguous(), torch.tanh(m[:, 1]).contiguous()
     s_mlp, g_mlp = (1.0 + m[:, 2]).contiguous(), torch.tanh(m[:, 3]).contiguous()
 
-    # attention: RMSNorm * (1 + scale) once, int8 for qkv when it runs the kernel
+    # attention: fast-path merges qkv norm/quant, RMSNorm+MRoPE+BHLD, and regS/INT8 flash attention
     att = self.attention
-    h, q = _norm_scale(x2, self.attention_norm1, s_msa, L, quant_target(x2, att.qkv))
-    h = h.view(B, L, D)
-    with shared_activation(h, q):
-        attn_out = att(h, attn_mask, freqs_cis, transformer_options=transformer_options)
-    del h, q
+    if _att_eligible(att, x, attn_mask, freqs_cis, transformer_options):
+        attn_out = _fused_attn(x2, B, L, D, self.attention_norm1, s_msa, att, attn_mask, freqs_cis)
+    else:
+        raw_mask = attn_mask.dense() if isinstance(attn_mask, _KeyValidMask) else attn_mask
+        h, q = _norm_scale(x2, self.attention_norm1, s_msa, L, quant_target(x2, att.qkv))
+        h = h.view(B, L, D)
+        with shared_activation(h, q):
+            attn_out = att(h, raw_mask, freqs_cis, transformer_options=transformer_options)
+        del h, q
 
     # x + tanh(gate) * RMSNorm(attn), then RMSNorm * (1 + scale) for w1 / w3 (one shared quantization)
     ff = self.feed_forward
@@ -525,6 +835,171 @@ def _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options
     return out.view(B, L, D)
 
 
+def _tensor_sig(t, allow_slice_pin=False):
+    if t is None:
+        return None, None
+    st = t.untyped_storage()
+    if t.is_inference():
+        # Inference tensors have no _base or _version; pin the underlying storage only for
+        # sliced views (e.g. Edit-mode context[:, :-3]) so the storage stays valid across steps.
+        pin = allow_slice_pin and (t.numel() * t.element_size() < st.nbytes())
+        ref = ("s", st) if pin else ("w", weakref.ref(t))
+        ver = None
+    else:
+        owner = t._base if t._base is not None else t
+        ref = ("w", weakref.ref(owner))
+        ver = t._version
+    return ref, (
+        st._cdata,
+        st.data_ptr(),
+        st.nbytes(),
+        t.storage_offset(),
+        tuple(t.shape),
+        tuple(t.stride()),
+        t.dtype,
+        t.device,
+        ver,
+    )
+
+
+def _ref_match(a, b):
+    if a is None and b is None:
+        return True
+    if a is None or b is None or a[0] != b[0]:
+        return False
+    if a[0] == "s":
+        return a[1]._cdata == b[1]._cdata
+    oa, ob = a[1](), b[1]()
+    return oa is not None and oa is ob
+
+
+def _mod_sig(mod):
+    if (getattr(mod, "weight_function", None) or getattr(mod, "bias_function", None)
+            or mod._forward_hooks or mod._forward_pre_hooks or "forward" in mod.__dict__):
+        return None
+    w = getattr(mod, "weight", None)
+    if w is None or hasattr(w, "_qdata"):
+        return None
+    b = getattr(mod, "bias", None)
+    if b is not None and hasattr(b, "_qdata"):
+        return None
+    wr, wk = _tensor_sig(w)
+    br, bk = _tensor_sig(b)
+    return (wr, br), (wk, bk, getattr(mod, "eps", None))
+
+
+def _project_llm_cond(self, llm_features, text_mask_orig, text_mask_3d):
+    """Compute (and cache across denoising steps, up to 2 entries for CFG cond/uncond)
+    llm_cond_proj(llm_cond_norm(llm_features)), which has a 468 MB BF16 weight matrix."""
+    def _compute():
+        if text_mask_3d is None:
+            return self.llm_cond_proj(self.llm_cond_norm(llm_features))
+        return self.llm_cond_proj(self.llm_cond_norm(llm_features * text_mask_3d)) * text_mask_3d
+
+    if torch.is_grad_enabled():
+        return _compute()
+    ns = _mod_sig(self.llm_cond_norm)
+    ps = _mod_sig(self.llm_cond_proj)
+    if ns is None or ps is None:
+        return _compute()
+    fr, fk = _tensor_sig(llm_features, allow_slice_pin=True)
+    mr, mk = _tensor_sig(text_mask_orig, allow_slice_pin=True)
+    refs = (fr, mr, ns[0][0], ns[0][1], ps[0][0], ps[0][1])
+    key = (fk, mk, ns[1], ps[1])
+    cache = _llm_cond_cache.get(self)
+    if cache is not None:
+        for i, (ckey, crefs, cval) in enumerate(cache):
+            if ckey == key and all(_ref_match(r, cr) for r, cr in zip(refs, crefs)):
+                if i > 0:
+                    cache.insert(0, cache.pop(i))
+                return cval
+    val = _compute()
+    if cache is None:
+        cache = []
+        _llm_cond_cache[self] = cache
+    cache.insert(0, (key, refs, val))
+    if len(cache) > 2:
+        del cache[2:]
+    return val
+
+
+def _backbone_forward(self, llm_features, ref_tokens, img_tokens, t, position_ids, text_mask, transformer_options={}):
+    import comfy.ldm.ideogram4.model as im
+    import comfy.model_management as mm
+    import comfy.model_prefetch
+    if mm.in_training or not fused_ok():
+        return _orig["backbone"](self, llm_features, ref_tokens, img_tokens, t, position_ids, text_mask,
+                                 transformer_options=transformer_options)
+    B, L_img, _ = img_tokens.shape
+    device = img_tokens.device
+
+    t_cond = self.t_embedding(t, dtype=img_tokens.dtype)
+    if t.dim() == 1:
+        t_cond = t_cond.unsqueeze(1)
+    adaln_input = F.silu(self.adaln_proj(t_cond))
+
+    parts = []
+    L_text = 0
+    text_mask_orig = text_mask
+    if llm_features is not None:
+        L_text = llm_features.shape[1]
+        if text_mask is None:
+            parts.append(_project_llm_cond(self, llm_features, None, None))
+        else:
+            text_mask = text_mask.to(llm_features.dtype).unsqueeze(-1)
+            parts.append(_project_llm_cond(self, llm_features, text_mask_orig, text_mask))
+    if ref_tokens is not None:
+        parts.append(self.ref_latent_proj(ref_tokens))
+    parts.append(self.input_proj(img_tokens))
+    h = torch.cat(parts, dim=1)
+    del parts
+    L_cond = h.shape[1] - L_img
+
+    is_image = torch.zeros(h.shape[1], dtype=torch.long, device=device)
+    is_image[L_cond:] = 1
+    h = h + self.embed_image_indicator(is_image, out_dtype=h.dtype)
+    if self.reference_latent_indicator is not None:
+        is_ref = torch.zeros(h.shape[1], dtype=torch.long, device=device)
+        is_ref[L_text:L_cond] = 1
+        h = h + self.reference_latent_indicator(is_ref, out_dtype=h.dtype)
+
+    freqs_cis = im.precompute_freqs_cis(
+        self.head_dim, position_ids.transpose(0, 1), self.rope_theta,
+        rope_dims=self.mrope_section, interleaved_mrope=True, device=device,
+    )
+    freqs_cis = im._split_half_rope_matrix(freqs_cis)
+
+    attn_mask = None
+    if text_mask is not None:
+        from . import attention_mps as A
+        use_kpad = (
+            _att_fast_ok and h.device.type == "mps" and h.dtype == torch.bfloat16
+            and self.head_dim == 256 and A._installed and _ready()
+            and not (transformer_options and "optimized_attention_override" in transformer_options)
+            and A._cap_ready("attention_d256", lambda: A._verify(256))
+            and hasattr(A._libs.get(256), "attn_bf16_kpad")
+            and all(type(layer).forward is _block_forward and "forward" not in layer.__dict__
+                    and not layer._forward_pre_hooks for layer in self.layers)
+        )
+        if use_kpad:
+            kvalid = torch.ones(B, h.shape[1], dtype=torch.uint8, device=device)
+            kvalid[:, :L_text] = (text_mask[..., 0] != 0).to(torch.uint8)
+            attn_mask = _KeyValidMask(kvalid, L_text, text_mask, h.dtype)
+        else:
+            segment_ids = torch.ones(B, h.shape[1], dtype=torch.long, device=device)
+            segment_ids[:, :L_text][text_mask[..., 0] == 0] = im.SEQUENCE_PADDING_INDICATOR
+            attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
+            attn_mask = torch.zeros_like(attn_mask, dtype=h.dtype).masked_fill_(~attn_mask, -torch.finfo(h.dtype).max)
+
+    prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), device, transformer_options)
+    for layer in self.layers:
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, layer, h.dtype)
+        h = layer(h, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
+    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
+
+    return self.final_layer(h[:, L_cond:], adaln_input)
+
+
 _EST_KEY = "comfy.model_base:BaseModel.memory_required"
 
 
@@ -553,7 +1028,7 @@ def _install_memory_estimate():
 
 
 def install():
-    global _installed
+    global _installed, _att_fast_ok
     if _installed or sys.platform != "darwin":
         return
     _install_memory_estimate()
@@ -569,6 +1044,11 @@ def install():
     if not _upstream.allow("comfy.ldm.ideogram4.model:Ideogram4TransformerBlock.forward", _orig["block"], TAG):
         return
     im.Ideogram4TransformerBlock.forward = _block_forward
+    _orig["att"] = im.Ideogram4Attention.forward
+    _att_fast_ok = _upstream.allow("comfy.ldm.ideogram4.model:Ideogram4Attention.forward", _orig["att"], TAG)
+    _orig["backbone"] = im.Ideogram4Transformer._backbone
+    if _upstream.allow("comfy.ldm.ideogram4.model:Ideogram4Transformer._backbone", _orig["backbone"], TAG):
+        im.Ideogram4Transformer._backbone = _backbone_forward
     _installed = True
-    print(f"{TAG} Ideogram 4/4.6 block RMSNorm, adaLN scale/gate, residuals and SwiGLU fused on MPS, "
-          f"quantizing for the int8 projections (self-check on first use).")
+    print(f"{TAG} Ideogram 4/4.6 block RMSNorm, adaLN scale/gate, residuals, SwiGLU and QKV+MRoPE attention "
+          f"fused on MPS, quantizing for int8 projections/attention (self-check on first use).")

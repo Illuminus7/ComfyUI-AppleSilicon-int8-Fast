@@ -230,3 +230,170 @@ def test_memory_estimate_uses_the_flash_formula_while_the_pack_attention_runs(IG
         if "memory_required" in mb.Ideogram4.__dict__:
             del mb.Ideogram4.memory_required
         IG._orig.pop("memory_required", None)
+
+
+@requires_mps
+def test_d256_regs_bf16_and_i8_attention_and_kpad():
+    """D=256 regS BF16 & INT8 flash attention (causal, GQA, ragged tails, 1D kvalid mask, and
+    _flash_i8_from_q bit-exact parity with _flash_i8)."""
+    from _patches import attention_mps as A
+    assert A._verify(256) and A._verify_i8(256)
+    assert hasattr(A._libs[256], "attn_bf16_kpad")
+    assert hasattr(A._libs_i8[256], "attn_qk8_bf16_kpad")
+    g = torch.Generator().manual_seed(7)
+    B, H, Hk, L, D = 2, 4, 2, 173, 256
+    q = torch.randn(B, H, L, D, generator=g, dtype=torch.bfloat16).to("mps")
+    k = (torch.randn(B, Hk, L, D, generator=g, dtype=torch.bfloat16) + 2.5).to("mps")
+    v = torch.randn(B, Hk, L, D, generator=g, dtype=torch.bfloat16).to("mps")
+    kv = torch.ones(B, L, dtype=torch.uint8)
+    kv[0, :23] = 0
+    kv[1, :5] = 0
+    kv_mps = kv.to("mps")
+    scale = D ** -0.5
+
+    out_bf = A._flash_bf16(q, k, v, scale, kvalid=kv_mps)
+    out_i8 = A._flash_i8(q, k, v, scale, kvalid=kv_mps)
+
+    # _flash_i8_from_q with externally quantized Q must be bit-identical to _flash_i8
+    q8 = torch.empty(B, H, L, D, device="mps", dtype=torch.int8)
+    qs = torch.empty(B, H, L, device="mps", dtype=torch.float32)
+    mk_dummy = torch.empty(B, H, D, device="mps", dtype=torch.float32)
+    A._libs_i8[256].quant8_bf16(q, q8, qs, mk_dummy, [L, H, *q.stride()[:3]], 0,
+                                threads=(B * H * L * 32, 1, 1), group_size=(256, 1, 1))
+    out_i8_fq = A._flash_i8_from_q(q8, qs, k, v, scale, kvalid=kv_mps)
+    assert torch.equal(out_i8, out_i8_fq)
+
+    kr = k.cpu().float().repeat_interleave(H // Hk, 1)
+    vr = v.cpu().float().repeat_interleave(H // Hk, 1)
+    sc = (q.cpu().float() @ kr.transpose(-1, -2)) * scale
+    sc = sc.masked_fill(kv[:, None, None, :] == 0, float("-inf"))
+    ref = (torch.softmax(sc, -1) @ vr).transpose(1, 2)
+    assert _err(out_bf, ref) < 0.01
+    assert _err(out_i8, ref) < 0.02
+
+
+@requires_mps
+def test_qkv_rms_rope_bhld_matches_stock_and_quant8(IG):
+    """Fused qkv_rms_rope_bhld matches rms_rope_split_half + BHLD transpose, and its Q8 variant
+    is bit-identical to attention_mps quant8_d256 on the written BF16 Q."""
+    import comfy_kitchen as ck
+    from _patches import attention_mps as A
+    assert IG._ready() and A._verify_i8(256)
+    g = torch.Generator().manual_seed(11)
+    B, L, H = 2, 75, 4
+    qkv = (torch.randn(B, L, 3, H, 256, generator=g) * 1.8).to("mps", torch.bfloat16)
+    _, _, freqs = _inputs(1, L, seed=3)
+
+    class _N:
+        def __init__(self, w):
+            self.weight, self.eps = w, 1e-5
+
+    nq = _N((torch.randn(256, generator=g) * 0.2 + 1).to("mps", torch.bfloat16))
+    nk = _N((torch.randn(256, generator=g) * 0.2 + 1).to("mps", torch.bfloat16))
+
+    q_f, k_f, v_f = IG._qkv_rms_rope_bhld(qkv.reshape(B * L, -1), B, L, H, nq, nk, freqs, quant_q=False)
+    q8_f, qs_f, k_f2, v_f2 = IG._qkv_rms_rope_bhld(qkv.reshape(B * L, -1), B, L, H, nq, nk, freqs, quant_q=True)
+    assert torch.equal(k_f, k_f2) and torch.equal(v_f, v_f2)
+
+    q_in, k_in, v_in = qkv.unbind(dim=2)
+    q_ref, k_ref = ck.rms_rope_split_half(q_in, k_in, freqs, nq.weight, nk.weight, 1e-5)
+    assert _err(q_f, q_ref.transpose(1, 2)) < 0.01
+    assert _err(k_f, k_ref.transpose(1, 2)) < 0.01
+    assert torch.equal(v_f, v_in.transpose(1, 2).contiguous())
+
+    q8_ref = torch.empty_like(q8_f)
+    qs_ref = torch.empty_like(qs_f)
+    mk_dummy = torch.empty(B, H, 256, device="mps")
+    A._libs_i8[256].quant8_bf16(q_f, q8_ref, qs_ref, mk_dummy, [L, H, *q_f.stride()[:3]], 0,
+                                threads=(B * H * L * 32, 1, 1), group_size=(256, 1, 1))
+    assert torch.equal(q8_f, q8_ref) and torch.equal(qs_f, qs_ref)
+
+
+@requires_mps
+def test_fused_attention_backbone_kpad_and_llm_cond_cache(IG, monkeypatch):
+    """End-to-end 2-layer Ideogram4Transformer: fused attention + 1D kpad mask + llm_cond_proj
+    cache (including Edit-mode sliced views and weight-mutation invalidation) match stock."""
+    import comfy.ldm.ideogram4.model as im
+    import comfy.ops
+    from _patches import attention_mps as A
+    assert IG._ready() and A._verify(256)
+    torch.manual_seed(5)
+    model = im.Ideogram4Transformer(
+        emb_dim=D, num_layers=2, num_heads=HEADS, intermediate_size=FFN, adaln_dim=ADALN,
+        in_channels=32, llm_features_dim=128, rope_theta=5e6, mrope_section=(24, 20, 20),
+        norm_eps=1e-5, ref_in_channels=64, operations=comfy.ops.disable_weight_init,
+    )
+    for p in model.parameters():
+        p.data.normal_(0, 0.04)
+    for m in model.modules():
+        if isinstance(m, comfy.ops.disable_weight_init.RMSNorm) and m.weight is not None:
+            m.weight.data.normal_(1.0, 0.1)
+    model = model.to("mps", torch.bfloat16)
+
+    B, L_text, L_img = 2, 16, 48
+    L = L_text + L_img
+    g = torch.Generator().manual_seed(9)
+    llm_full = (torch.randn(B, L_text + 3, 128, generator=g)).to("mps", torch.bfloat16)
+    llm = llm_full[:, :-3]  # Edit-mode view with changing Python id across steps
+    img = torch.randn(B, L_img, 32, generator=g).to("mps", torch.bfloat16)
+    t = torch.tensor([0.3, 0.7], device="mps", dtype=torch.float32)
+    pos = torch.stack([torch.zeros(L), torch.arange(L) // 8, torch.arange(L) % 8], 1).long().to("mps")
+    tmask = torch.ones(B, L_text, device="mps", dtype=torch.float32)
+    tmask[0, :6] = 0.0
+    tmask[1, :2] = 0.0
+
+    orig_backbone = im.Ideogram4Transformer._backbone
+    orig_block = IG._orig["block"]
+    monkeypatch.setitem(IG._orig, "att", im.Ideogram4Attention.forward)
+    monkeypatch.setitem(IG._orig, "backbone", orig_backbone)
+    monkeypatch.setattr(IG, "_att_fast_ok", True)
+    monkeypatch.setattr(A, "_installed", True)
+    monkeypatch.setattr(A, "_use_i8", False)
+    monkeypatch.setattr(im.Ideogram4TransformerBlock, "forward", IG._block_forward)
+    monkeypatch.setattr(im.Ideogram4Transformer, "_backbone", IG._backbone_forward)
+
+    with torch.inference_mode():
+        # Reference stock run
+        ref_unmasked = orig_backbone(model, llm, None, img, t, pos, None)
+        ref_masked = orig_backbone(model, llm, None, img, t, pos, tmask)
+
+        # Unmasked fast path (step 1: miss, step 2 with fresh view: hit)
+        got1 = model._backbone(llm_full[:, :-3], None, img, t, pos, None)
+        got2 = model._backbone(llm_full[:, :-3], None, img, t, pos, None)
+        assert _err(got1, ref_unmasked) < 0.015
+        assert torch.equal(got1, got2)
+
+        # Masked B=2 fast path via _KeyValidMask (step 1: miss, step 2: hit)
+        got_m1 = model._backbone(llm_full[:, :-3], None, img, t, pos, tmask)
+        got_m2 = model._backbone(llm_full[:, :-3], None, img, t, pos, tmask)
+        assert _err(got_m1, ref_masked) < 0.015
+        assert torch.equal(got_m1, got_m2)
+
+        # Dedicated cache hit & weight-invalidation check (both inference-mode and normal sliced views)
+        IG._llm_cond_cache.pop(model, None)
+        llm_inf = torch.randn(B, L_text + 3, 128, device="mps", dtype=torch.bfloat16)
+        v1 = IG._project_llm_cond(model, llm_inf[:, :-3], None, None)
+        v2 = IG._project_llm_cond(model, llm_inf[:, :-3], None, None)
+        assert v1 is v2  # cache hit across fresh slice views of same underlying inference tensor!
+        v1b = IG._project_llm_cond(model, llm_full[:, :-3], None, None)
+        v2b = IG._project_llm_cond(model, llm_full[:, :-3], None, None)
+        assert v1b is v2b
+    with torch.no_grad():
+        model.llm_cond_proj.weight.add_(0.01)  # bumps _version (as ModelPatcher in-place patching does)
+    with torch.inference_mode():
+        v3 = IG._project_llm_cond(model, llm_inf[:, :-3], None, None)
+        assert v3 is not v1  # invalidated cleanly!
+
+        # Verify fallback guard: optimized_attention_override disables fast path & materializes dense mask
+        blk = model.layers[0]
+        x_t, adaln_t, freqs_t = _inputs(2, 40)
+        kvalid = torch.ones(2, 40, dtype=torch.uint8, device="mps")
+        kvalid[0, :5] = 0
+        tm_small = torch.ones(2, 10, 1, dtype=torch.bfloat16, device="mps")
+        tm_small[0, :5] = 0
+        kmask = IG._KeyValidMask(kvalid, 10, tm_small, torch.bfloat16)
+        assert IG._att_eligible(blk.attention, x_t, kmask, freqs_t, {})
+        assert not IG._att_eligible(blk.attention, x_t, kmask, freqs_t, {"optimized_attention_override": lambda *a, **k: None})
+        dense = kmask.dense()
+        assert dense.shape == (2, 1, 40, 40) and dense.dtype == torch.bfloat16
+        assert (dense[0, 0, 10:, :5] < -1e30).all() and (dense[0, 0, 10:, 5:] == 0).all()

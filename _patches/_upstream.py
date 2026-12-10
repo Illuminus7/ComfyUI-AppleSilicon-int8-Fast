@@ -27,7 +27,9 @@ TAG = "[AppleSilicon-int8-Fast/upstream]"
 # spans ComfyUI v0.43.0 through v0.48.0.
 KNOWN = {
     "comfy.ldm.krea2.model:RMSNorm.forward": {'af1174e2996630dc'},
+    "comfy.ldm.ideogram4.model:Ideogram4Attention.forward": {'84b131ef3581e776'},  # 0.48
     "comfy.ldm.ideogram4.model:Ideogram4TransformerBlock.forward": {'05567622add2de7b'},  # 0.48
+    "comfy.ldm.ideogram4.model:Ideogram4Transformer._backbone": {'8050eebcf0d527af'},  # 0.48
     "comfy.model_base:BaseModel.memory_required": {'1850d442372ff336'},
     "comfy.ldm.krea2.model:SwiGLU.forward": {'1ede4eb191925113'},
     "comfy.ldm.krea2.model:Attention.forward": {'4037e7f9193b3948'},
@@ -50,6 +52,9 @@ KNOWN = {
     "comfy.ldm.lightricks.vae.na_diffusion_decoder:SwiGLU.forward": {'8fbe0b2f59b37689'},
     "comfy.ldm.lightricks.vae.na_diffusion_decoder:DiffusionNABlock.forward": {'0dbcb3efaeb73767', 'a585b28873d94c39'},
     "comfy.ldm.wan.vae:RMS_norm.forward": {'40ae6661d891ae67'},
+    "comfy.text_encoders.llama:TransformerBlock.forward": {'6fcc8b75b6a54c00'},  # 0.48
+    "comfy.text_encoders.llama:Attention.forward": {'68c849d4e39cccb1'},  # 0.48
+    "comfy.text_encoders.llama:MLP.forward": {'a0a4b42a18303292'},  # 0.48
 }
 
 _checked = {}

@@ -35,6 +35,7 @@ __all__ = [
     "ops_bias_fp8",
     "optrace",
     "psutil_vmstat",
+    "qwen3_decode_mps",
     "rmsnorm_mps_large",
     "rope_fast_mps",
     "scaled_mm_fp8",

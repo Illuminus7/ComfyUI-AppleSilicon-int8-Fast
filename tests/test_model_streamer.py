@@ -136,9 +136,9 @@ def _build_toy_ckpt(tmpdir: str, dtype=torch.bfloat16, large_embed: bool = True)
 def test_version_is_2_0():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     toml_text = open(os.path.join(root, "pyproject.toml"), encoding="utf-8").read()
-    assert 'version = "2.0.0"' in toml_text
+    assert 'version = "2.0.1"' in toml_text
     init_text = open(os.path.join(root, "__init__.py"), encoding="utf-8").read()
-    assert '__version__ = "2.0.0"' in init_text
+    assert '__version__ = "2.0.1"' in init_text
 
 
 def test_auto_thresholds_active_on_every_mac_size():

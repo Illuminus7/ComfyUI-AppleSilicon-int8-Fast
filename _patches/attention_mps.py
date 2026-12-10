@@ -8,6 +8,8 @@ to the attention function ComfyUI picked. DEFAULT ON where the shader builds and
 its self-check; ASFP8_ATTENTION=off disables.
 """
 
+import contextvars
+import functools
 import sys
 
 import torch
@@ -1199,6 +1201,19 @@ KERNELS_I8_D128(f16, half)
 """
 _libs_i8 = {}
 _use_i8 = False
+# Set while a layer whose checkpoint asks for full-precision attention runs (see int8_allowed_by).
+_full_precision = contextvars.ContextVar("asfp8_attention_full_precision", default=False)
+
+
+def int8_allowed_by(config):
+    """Whether a layer's ComfyAttention.config lets QK^T run in int8. A checkpoint can list per
+    layer the attention it was calibrated for ({"attention": "comfy_kitchen_int8"}); a layer it
+    gives a config without that entry (Ideogram 4.6 keeps 7 of its 34 that way) runs the default,
+    full-precision attention on CUDA, so it does here too. No config: no opinion, int8 allowed."""
+    if config is None:
+        return True
+    configs = config if isinstance(config, list) else [config]
+    return any(isinstance(c, dict) and c.get("attention") == "comfy_kitchen_int8" for c in configs)
 
 _SUFFIX = {torch.bfloat16: "bf16", torch.float16: "f16"}
 
@@ -1216,7 +1231,7 @@ def _cap_ready(key, check):
 def _flash(q, k, v, scale, is_causal=False):
     """q: [B, H, Lq, D], k/v: [B, Hkv, Lk, D] (any strides, D contiguous) -> [B, Lq, H, D]."""
     D = q.shape[-1]
-    if not is_causal and _use_i8 and D % 32 == 0 and D & (D // 32 - 1) == 0:
+    if not is_causal and _use_i8 and D % 32 == 0 and D & (D // 32 - 1) == 0 and not _full_precision.get():
         # INT8 QK^T pays O(H*Lq + Hk*Lk) Hadamard+quantize setup for O(H*Lq*Lk) compute savings;
         # below the roofline harmonic-length crossover, bf16 is both faster and lossless.
         H, Lq = q.shape[1], q.shape[2]
@@ -1385,7 +1400,20 @@ def _make_attention(orig):
         return orig(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape,
                     skip_output_reshape=skip_output_reshape, **kwargs)
 
-    return attention_mps
+    # wrap_attn drops preferred_attention before attention_mps runs: read the layer's config here
+    @functools.wraps(attention_mps)
+    def attention_entry(*args, **kwargs):
+        preferred = kwargs.get("preferred_attention")
+        if (preferred is not None and getattr(preferred, "function", None) is None
+                and not int8_allowed_by(getattr(preferred, "config", None))):
+            token = _full_precision.set(True)
+            try:
+                return attention_mps(*args, **kwargs)
+            finally:
+                _full_precision.reset(token)
+        return attention_mps(*args, **kwargs)
+
+    return attention_entry
 
 
 def _eligible(q, k, v):

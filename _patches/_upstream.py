@@ -24,16 +24,18 @@ TAG = "[AppleSilicon-int8-Fast/upstream]"
 
 # qualified name (module:qualname) -> fingerprints of the upstream versions the override matches.
 # Generated with tests/upstream_fingerprints.py using ast.unparse (stable across Python 3.10-3.15+):
-# spans ComfyUI v0.43.0 through v0.47.1.
+# spans ComfyUI v0.43.0 through v0.48.0.
 KNOWN = {
     "comfy.ldm.krea2.model:RMSNorm.forward": {'af1174e2996630dc'},
+    "comfy.ldm.ideogram4.model:Ideogram4TransformerBlock.forward": {'05567622add2de7b'},  # 0.48
+    "comfy.model_base:BaseModel.memory_required": {'1850d442372ff336'},
     "comfy.ldm.krea2.model:SwiGLU.forward": {'1ede4eb191925113'},
     "comfy.ldm.krea2.model:Attention.forward": {'4037e7f9193b3948'},
     "comfy.ldm.krea2.model:SingleStreamBlock.forward": {'0cb68cd9418e5a42'},
     "comfy.ldm.krea2.model:LastLayer.forward": {'d81c3d92a429271a'},
     "comfy.ldm.minimax.model:_mod_scale_shift": {'063a0643a921f841'},
     "comfy.ldm.minimax.model:_mod_gate": {'6764ea5d6f2ac2aa'},
-    "comfy.ldm.minimax.model:DiTBlock.forward": {'ca90247f13b6f25e'},
+    "comfy.ldm.minimax.model:DiTBlock.forward": {'ca90247f13b6f25e', 'b1fa4d333c286494'},  # 0.48: MLP chunked above MLP_CHUNK_TOKENS, mirrored
     "comfy.ldm.minimax.model:MLP.forward": {'a6c5843e11cc93f8'},
     "comfy.ops:_swiglu_eager": {'2b605fc7d2923eba'},
     "comfy.ops:linear_input_act": {'90629ba3f2377d69', 'ceece72af1b2151a'},

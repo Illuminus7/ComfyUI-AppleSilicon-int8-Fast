@@ -29,6 +29,7 @@ TAG = "[AppleSilicon-int8-Fast/minimax_h3]"
 _installed = False
 _lib = None
 _orig = {}
+_hm = None   # comfy.ldm.minimax.model, read for MLP_CHUNK_TOKENS
 
 _MSL = r"""
 #include <metal_stdlib>
@@ -492,9 +493,23 @@ def _dit_block_forward(self, x, t_emb, mod_segments, rope_freqs, transformer_opt
         h, q_mlp = _norm_mod_seg_q(x, self.norm2, shift_mlp, scale_mlp, mod_segments, fc1_lin)
     else:
         h, q_mlp = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments), None
-    with shared_activation(h, q_mlp):
-        mlp_out = self.mlp(h)
-    return _mod_gate(x, gate_mlp, mlp_out, mod_segments)
+    chunk_tokens = getattr(_hm, "MLP_CHUNK_TOKENS", None) if _hm is not None else None
+    if chunk_tokens is None or h.shape[0] <= chunk_tokens:
+        with shared_activation(h, q_mlp):
+            mlp_out = self.mlp(h)
+        return _mod_gate(x, gate_mlp, mlp_out, mod_segments)
+    # As upstream (ComfyUI 0.48+): above MLP_CHUNK_TOKENS the MLP runs on each half of the
+    # tokens in turn, which halves the [tokens, 2 * ffn] fc1 buffer. Rows are independent, so
+    # each half takes its rows of the pre-quantized activation and the result is the same.
+    halves = h.tensor_split(2)
+    q_halves = ((None, None) if q_mlp is None
+                else tuple((q_mlp[0], q, s) for q, s in zip(q_mlp[1].tensor_split(2), q_mlp[2].tensor_split(2))))
+    for hs, qs in zip(halves, q_halves):
+        with shared_activation(hs, qs):
+            out = self.mlp(hs)
+        hs.copy_(out)
+        del out
+    return _mod_gate(x, gate_mlp, h, mod_segments)
 
 
 def _swiglu_q(x, linear):
@@ -708,6 +723,8 @@ def install():
         import comfy.quant_ops
     except Exception:
         return
+    global _hm
+    _hm = hm
     ck = comfy.quant_ops.ck
     _orig["rms_rope_split_half_"] = ck.rms_rope_split_half_
     _orig["_mod_scale_shift"] = hm._mod_scale_shift

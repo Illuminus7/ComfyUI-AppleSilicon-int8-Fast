@@ -17,7 +17,7 @@ Alternative: Open the terminal, cd to your custom nodes folder, type git clone h
 
 The kernels are tuned on an M5 Max. Smaller M5 chips run the same kernels with fewer GPU cores; they should get the same relative speedups, but the large models (MiniMax H3 needs about 40 GB) won't fit in their memory.
 
-This was tested with ComfyUI v0.43 to v0.46 and PyTorch 2.13 to 2.15. Future updates may break compatibility. Some speedups replace ComfyUI functions with fused versions of the same code; if a ComfyUI update changes one of them, the console says so at startup. Set `ASFP8_UPSTREAM_STRICT=1` to use ComfyUI's own code for those until the node is updated.
+This was tested with ComfyUI v0.43 to v0.48 and PyTorch 2.13 to 2.15. Future updates may break compatibility. Some speedups replace ComfyUI functions with fused versions of the same code; if a ComfyUI update changes one of them, the console says so at startup. Set `ASFP8_UPSTREAM_STRICT=1` to use ComfyUI's own code for those until the node is updated.
 
 No startup arguments are needed (Comfy Desktop's default `--enable-manager` is fine). Memory-related arguments are not recommended.
 
@@ -29,7 +29,7 @@ Sample workflows for Krea 2, MiniMax H3 and LTX 2.5 are on Hugging Face: [Illumi
 
 **Fast INT8 ConvRot LoRA merging.** Applying standard (non-bypass) LoRAs to INT8 ConvRot models (such as Krea 2, MiniMax H3, or LTX 2.5) merges directly in rotated ConvRot space via a single-pass Metal shader — rotating only the tiny low-rank LoRA `down` matrix instead of un-rotating and re-rotating all model weights, and using in-register FWHT Metal kernels for non-plain adapters (`ASFP8_INT8_LORA_MERGE=off` disables).
 
-**INT8 attention** is on by default. It makes generation faster (about 6% for Krea 2 at 2048×2048 and 9–12% for MiniMax H3 video), but it may change images slightly: same scene and composition, with small differences in details. To turn it off, start ComfyUI with the environment variable `INT8_ATTENTION=off`:
+**INT8 attention** is on by default. It makes generation faster (about 6% for Krea 2 at 2048×2048 and 9–12% for MiniMax H3 video), but it may change images slightly: same scene and composition, with small differences in details. Layers that a model's checkpoint marks for full-precision attention keep it (Ideogram 4.6 marks 7 of its 34). To turn it off, start ComfyUI with the environment variable `INT8_ATTENTION=off`:
 - from the terminal: `INT8_ATTENTION=off python main.py`
 - ComfyUI Desktop: run `launchctl setenv INT8_ATTENTION off` in the terminal, then restart ComfyUI (`launchctl unsetenv INT8_ATTENTION` turns it back on).
 

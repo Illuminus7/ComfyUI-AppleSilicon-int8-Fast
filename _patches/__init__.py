@@ -11,6 +11,7 @@ __all__ = [
     "fp8_linear_kernel_mps",
     "fp8_mps_strided",
     "fused_norm_mps",
+    "ideogram4_mps",
     "int4_linear_mps",
     "int8_linear_kernel_mps",
     "int8_linear_mps",

@@ -248,3 +248,85 @@ def test_sparse_node_accepts_mps(H, monkeypatch):
     assert fake._ineligible(q, q, q, 128) is None
     assert fake._ineligible(q, q, q, 64) is not None
     assert fake._ineligible(q.cpu(), q.cpu(), q.cpu(), 128) == "not on CUDA"
+
+
+def _toy_dit_block(hm):
+    import comfy.ops
+    torch.manual_seed(5)
+    block = hm.DiTBlock(256, 2, 128, 512, 64, 1e-6, 1e-6, operations=comfy.ops.disable_weight_init)
+    for p in block.parameters():
+        p.data.normal_(0, 0.05)
+    for norm in (block.norm1, block.norm2):
+        norm.weight.data.normal_(1.0, 0.1)
+    block = block.to("mps", torch.bfloat16)
+    attn_lin = torch.nn.Linear(256, 256, bias=False).to("mps", torch.bfloat16)
+    attn_lin.weight.data.normal_(0, 0.05)
+    attention = lambda h, rope_freqs=None, transformer_options={}: attn_lin(h)  # noqa: E731
+    t_emb = torch.randn(1, 64, device="mps", dtype=torch.bfloat16)
+    return block, attention, t_emb
+
+
+@requires_mps
+@pytest.mark.parametrize("chunk_tokens", [None, 4096, 16])
+def test_dit_block_forward_matches_upstream_with_mlp_chunking(H, monkeypatch, chunk_tokens):
+    """ComfyUI 0.48 runs the DiTBlock MLP on each half of the tokens above MLP_CHUNK_TOKENS.
+    The fused block mirrors it and gives the stock block's output either way."""
+    import comfy.ldm.minimax.model as hm
+    assert H._verify()
+    if chunk_tokens is None:
+        monkeypatch.delattr(hm, "MLP_CHUNK_TOKENS", raising=False)  # ComfyUI before 0.48
+    else:
+        monkeypatch.setattr(hm, "MLP_CHUNK_TOKENS", chunk_tokens, raising=False)
+    monkeypatch.setattr(H, "_hm", hm)
+    upstream = H._orig.get("DiTBlock", hm.DiTBlock.forward)
+    block, attention, t_emb = _toy_dit_block(hm)
+    x = torch.randn(40, 256, device="mps", dtype=torch.bfloat16)
+    segs = [(0, 25, 0), (25, 40, 1)]
+    with torch.inference_mode():
+        if chunk_tokens is None:  # the stock forward of 0.48 needs the constant: compare against no chunking
+            monkeypatch.setattr(hm, "MLP_CHUNK_TOKENS", 1 << 30, raising=False)
+            ref = upstream(block, x.clone(), t_emb, segs, None, attention=attention)
+            monkeypatch.delattr(hm, "MLP_CHUNK_TOKENS")
+        else:
+            ref = upstream(block, x.clone(), t_emb, segs, None, attention=attention)
+        got = H._dit_block_forward(block, x.clone(), t_emb, segs, None, attention=attention)
+    assert _err(got, ref) < 0.01
+
+
+@requires_mps
+def test_dit_block_chunked_mlp_gets_each_halfs_int8_activation(H, monkeypatch):
+    """With the MLP chunked, each half reaches fc1 with its own rows of the pre-quantized
+    activation, equal to quantizing that half on its own."""
+    import comfy.ldm.minimax.model as hm
+    from _patches import int8_linear_kernel_mps as I
+    assert H._verify() and I._verify()
+    monkeypatch.setattr(hm, "MLP_CHUNK_TOKENS", 16, raising=False)
+    monkeypatch.setattr(H, "_hm", hm)
+
+    def norm_mod_seg_q(x, norm, shift, scale, segments, linear):
+        h = H._orig["_mod_scale_shift"](norm(x), shift, scale, segments)
+        return h, (True, *I._quantize_activation(h, True))
+
+    monkeypatch.setattr(H, "_norm_mod_seg_q", norm_mod_seg_q)
+    block, attention, t_emb = _toy_dit_block(hm)
+    seen = []
+
+    class Recorder(torch.nn.Module):
+        def __init__(self, mlp):
+            super().__init__()
+            self.inner = mlp
+            self.fc1 = mlp.fc1
+
+        def forward(self, hs):
+            s = I._shared
+            assert s is not None and s[0] is hs and s[1] is True
+            q_ref, scale_ref = I._quantize_activation(hs.contiguous(), True)
+            assert torch.equal(s[2], q_ref) and torch.equal(s[3], scale_ref)
+            seen.append(hs.shape[0])
+            return self.inner(hs)
+
+    block.mlp = Recorder(block.mlp)
+    x = torch.randn(40, 256, device="mps", dtype=torch.bfloat16)
+    with torch.inference_mode():
+        H._dit_block_forward(block, x, t_emb, [(0, 40, 0)], None, attention=attention)
+    assert seen == [20, 20]

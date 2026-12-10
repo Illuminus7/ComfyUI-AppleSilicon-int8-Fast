@@ -29,7 +29,6 @@ KNOWN = {
     "comfy.ldm.krea2.model:RMSNorm.forward": {'af1174e2996630dc'},
     "comfy.ldm.ideogram4.model:Ideogram4Attention.forward": {'84b131ef3581e776'},  # 0.48
     "comfy.ldm.ideogram4.model:Ideogram4TransformerBlock.forward": {'05567622add2de7b'},  # 0.48
-    "comfy.ldm.ideogram4.model:Ideogram4Transformer._backbone": {'8050eebcf0d527af'},  # 0.48
     "comfy.model_base:BaseModel.memory_required": {'1850d442372ff336'},
     "comfy.ldm.krea2.model:SwiGLU.forward": {'1ede4eb191925113'},
     "comfy.ldm.krea2.model:Attention.forward": {'4037e7f9193b3948'},

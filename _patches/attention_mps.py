@@ -706,7 +706,7 @@ ATTN_REGS64(attn_f16_causal, half, true)
 # Optimized D=256 BF16/F16 flash attention (Ideogram 4 / 4.6, 18 heads x 256):
 # Keeps QK^T scores Sc register-resident (no 16 KB Ss), stages Q into Qs (16 KB), rescales
 # Oc[0..63] directly by its 4-row cooperative layout (eliminating the 64-entry orow array that
-# spilled registers), writes Ps row-by-row, and optionally applies a 1D [B, Lk] key-padding mask.
+# spilled registers), and writes Ps row-by-row.
 # Automatically falls back to _MSL if _verify(256) ever sees a layout mismatch on future hardware.
 _MSL_REGS_D256 = r"""
 #include <metal_stdlib>
@@ -716,9 +716,9 @@ using namespace mpp::tensor_ops;
 
 constant constexpr int BQ = 32, BKV = 128, NSG = 4, D = 256, SG_COL = 4;
 
-template <typename T, bool CAUSAL, bool KPAD>
+template <typename T, bool CAUSAL>
 inline void attn_regs_d256(device T* Q, device T* K, device T* V, device T* O,
-                           constant long* P, float scale, const device uchar* kvalid,
+                           constant long* P, float scale,
                            uint3 tgid, uint tid, uint sg, uint lane,
                            threadgroup half* Ps, threadgroup float* red, threadgroup T* Qs) {
   const int Lq = P[0], Lk = P[1], H = P[2], gqa = P[3];
@@ -789,16 +789,6 @@ inline void attn_regs_d256(device T* Q, device T* K, device T* V, device T* O,
     float4 s21 = float4(Sc[24], Sc[25], Sc[26], Sc[27]) * sl2;
     float4 s30 = float4(Sc[20], Sc[21], Sc[22], Sc[23]) * sl2;
     float4 s31 = float4(Sc[28], Sc[29], Sc[30], Sc[31]) * sl2;
-    bool4 km0 = bool4(true), km1 = bool4(true);
-    if constexpr (KPAD) {
-      const device uchar* kv = kvalid + long(b) * Lk + kb;
-      km0 = bool4(kv[c0] != 0, kv[c0 + 1] != 0, kv[c0 + 2] != 0, kv[c0 + 3] != 0);
-      km1 = bool4(kv[c1] != 0, kv[c1 + 1] != 0, kv[c1 + 2] != 0, kv[c1 + 3] != 0);
-      s00 = select(float4(-FLT_MAX), s00, km0); s01 = select(float4(-FLT_MAX), s01, km1);
-      s10 = select(float4(-FLT_MAX), s10, km0); s11 = select(float4(-FLT_MAX), s11, km1);
-      s20 = select(float4(-FLT_MAX), s20, km0); s21 = select(float4(-FLT_MAX), s21, km1);
-      s30 = select(float4(-FLT_MAX), s30, km0); s31 = select(float4(-FLT_MAX), s31, km1);
-    }
 
     float4 mx0 = max(s00, s01), mx1 = max(s10, s11), mx2 = max(s20, s21), mx3 = max(s30, s31);
     float bm0 = max(max(mx0.x, mx0.y), max(mx0.z, mx0.w));
@@ -848,20 +838,20 @@ inline void attn_regs_d256(device T* Q, device T* K, device T* V, device T* O,
       }
     }
 
-    { float4 p0 = KPAD ? select(float4(0.0f), fast::exp2(s00 - mn0), km0) : fast::exp2(s00 - mn0);
-      float4 p1 = KPAD ? select(float4(0.0f), fast::exp2(s01 - mn0), km1) : fast::exp2(s01 - mn0);
+    { float4 p0 = fast::exp2(s00 - mn0);
+      float4 p1 = fast::exp2(s01 - mn0);
       *(threadgroup half4*)(Ps + r0 * BKV + c0) = half4(p0); *(threadgroup half4*)(Ps + r0 * BKV + c1) = half4(p1);
       float4 sp = p0 + p1; l0 = l0 * a0 + (sp.x + sp.y + sp.z + sp.w); }
-    { float4 p0 = KPAD ? select(float4(0.0f), fast::exp2(s10 - mn1), km0) : fast::exp2(s10 - mn1);
-      float4 p1 = KPAD ? select(float4(0.0f), fast::exp2(s11 - mn1), km1) : fast::exp2(s11 - mn1);
+    { float4 p0 = fast::exp2(s10 - mn1);
+      float4 p1 = fast::exp2(s11 - mn1);
       *(threadgroup half4*)(Ps + r1 * BKV + c0) = half4(p0); *(threadgroup half4*)(Ps + r1 * BKV + c1) = half4(p1);
       float4 sp = p0 + p1; l1 = l1 * a1 + (sp.x + sp.y + sp.z + sp.w); }
-    { float4 p0 = KPAD ? select(float4(0.0f), fast::exp2(s20 - mn2), km0) : fast::exp2(s20 - mn2);
-      float4 p1 = KPAD ? select(float4(0.0f), fast::exp2(s21 - mn2), km1) : fast::exp2(s21 - mn2);
+    { float4 p0 = fast::exp2(s20 - mn2);
+      float4 p1 = fast::exp2(s21 - mn2);
       *(threadgroup half4*)(Ps + r2 * BKV + c0) = half4(p0); *(threadgroup half4*)(Ps + r2 * BKV + c1) = half4(p1);
       float4 sp = p0 + p1; l2 = l2 * a2 + (sp.x + sp.y + sp.z + sp.w); }
-    { float4 p0 = KPAD ? select(float4(0.0f), fast::exp2(s30 - mn3), km0) : fast::exp2(s30 - mn3);
-      float4 p1 = KPAD ? select(float4(0.0f), fast::exp2(s31 - mn3), km1) : fast::exp2(s31 - mn3);
+    { float4 p0 = fast::exp2(s30 - mn3);
+      float4 p1 = fast::exp2(s31 - mn3);
       *(threadgroup half4*)(Ps + r3 * BKV + c0) = half4(p0); *(threadgroup half4*)(Ps + r3 * BKV + c1) = half4(p1);
       float4 sp = p0 + p1; l3 = l3 * a3 + (sp.x + sp.y + sp.z + sp.w); }
 
@@ -880,16 +870,10 @@ inline void attn_regs_d256(device T* Q, device T* K, device T* V, device T* O,
     const int lim1 = CAUSAL ? min(kr, q0 + r1 - kb + 1) : kr;
     const int lim2 = CAUSAL ? min(kr, q0 + r2 - kb + 1) : kr;
     const int lim3 = CAUSAL ? min(kr, q0 + r3 - kb + 1) : kr;
-    bool4 km0 = bool4(true), km1 = bool4(true);
-    if constexpr (KPAD) {
-      const device uchar* kv = kvalid + long(b) * Lk + kb;
-      km0 = bool4(c0+0 < kr && kv[c0+0] != 0, c0+1 < kr && kv[c0+1] != 0, c0+2 < kr && kv[c0+2] != 0, c0+3 < kr && kv[c0+3] != 0);
-      km1 = bool4(c1+0 < kr && kv[c1+0] != 0, c1+1 < kr && kv[c1+1] != 0, c1+2 < kr && kv[c1+2] != 0, c1+3 < kr && kv[c1+3] != 0);
-    }
-    const bool4 m00 = (cv0 < lim0) && km0, m01 = (cv1 < lim0) && km1;
-    const bool4 m10 = (cv0 < lim1) && km0, m11 = (cv1 < lim1) && km1;
-    const bool4 m20 = (cv0 < lim2) && km0, m21 = (cv1 < lim2) && km1;
-    const bool4 m30 = (cv0 < lim3) && km0, m31 = (cv1 < lim3) && km1;
+    const bool4 m00 = cv0 < lim0, m01 = cv1 < lim0;
+    const bool4 m10 = cv0 < lim1, m11 = cv1 < lim1;
+    const bool4 m20 = cv0 < lim2, m21 = cv1 < lim2;
+    const bool4 m30 = cv0 < lim3, m31 = cv1 < lim3;
     float4 s00 = select(float4(-FLT_MAX), float4(Sc[0],  Sc[1],  Sc[2],  Sc[3])  * sl2, m00);
     float4 s01 = select(float4(-FLT_MAX), float4(Sc[8],  Sc[9],  Sc[10], Sc[11]) * sl2, m01);
     float4 s10 = select(float4(-FLT_MAX), float4(Sc[4],  Sc[5],  Sc[6],  Sc[7])  * sl2, m10);
@@ -1021,25 +1005,12 @@ kernel void NAME(device T* Q [[buffer(0)]], device T* K [[buffer(1)]], device T*
   threadgroup half Ps[BQ * BKV]; \
   threadgroup float red[SG_COL * BQ]; \
   threadgroup T Qs[BQ * D]; \
-  attn_regs_d256<T, CAUSAL, false>(Q, K, V, O, P, scale, nullptr, tgid, tid, sg, lane, Ps, red, Qs); \
-}
-#define ATTN_REGS256_KPAD(NAME, T) \
-kernel void NAME(device T* Q [[buffer(0)]], device T* K [[buffer(1)]], device T* V [[buffer(2)]], \
-                 device T* O [[buffer(3)]], constant long* P [[buffer(4)]], constant float& scale [[buffer(5)]], \
-                 const device uchar* kvalid [[buffer(6)]], \
-                 uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
-                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
-  threadgroup half Ps[BQ * BKV]; \
-  threadgroup float red[SG_COL * BQ]; \
-  threadgroup T Qs[BQ * D]; \
-  attn_regs_d256<T, false, true>(Q, K, V, O, P, scale, kvalid, tgid, tid, sg, lane, Ps, red, Qs); \
+  attn_regs_d256<T, CAUSAL>(Q, K, V, O, P, scale, tgid, tid, sg, lane, Ps, red, Qs); \
 }
 ATTN_REGS256(attn_bf16, bfloat, false)
 ATTN_REGS256(attn_f16, half, false)
 ATTN_REGS256(attn_bf16_causal, bfloat, true)
 ATTN_REGS256(attn_f16_causal, half, true)
-ATTN_REGS256_KPAD(attn_bf16_kpad, bfloat)
-ATTN_REGS256_KPAD(attn_f16_kpad, half)
 """
 
 # int8 attention, on by default (INT8_ATTENTION=off disables it), slightly lossy: S = QK^T runs as int8
@@ -1542,7 +1513,6 @@ KERNELS_I8_D128(f16, half)
 # Optimized D=256 INT8 attention (Ideogram 4 / 4.6 calibrated layers): vectorized quant8_d256 +
 # 2-stage parallel Metal K-mean + low-register register-resident Sc / staged-Q flash kernel
 # (16.5 KB TG mem, zero orow[64] spill -> ~68-69 TFLOPS vs ~50-52 TFLOPS generic).
-# Also provides 1D key-padding mask kernels (attn_qk8_*_kpad).
 # Automatically falls back to _MSL_I8 if _verify_i8(256) ever fails on future hardware.
 _MSL_I8_REGS_D256 = r"""
 #include <metal_stdlib>
@@ -1635,10 +1605,10 @@ inline void quant8_d256(const device T* x, device int8_t* x8, device float* xs, 
   op[1] = char4(clamp(rint(v1 * inv), -127.0f, 127.0f));
 }
 
-template <typename T, bool KPAD>
+template <typename T>
 inline void attn_qk8_d256(device int8_t* Q, device int8_t* K, device T* V, device T* O,
                           const device float* qs, const device float* ks, constant long* P, float scale,
-                          const device uchar* kvalid, uint3 tgid, uint tid, uint sg, uint lane,
+                          uint3 tgid, uint tid, uint sg, uint lane,
                           threadgroup half* Ps, threadgroup float* red, threadgroup int8_t* Qs) {
   const int Lq = P[0], Lk = P[1], H = P[2], gqa = P[3], Hk = H / gqa;
   const int b = tgid.z, tiles = (Lq + BQ - 1) / BQ, grp = int(tgid.x) % (tiles * gqa);
@@ -1708,16 +1678,6 @@ inline void attn_qk8_d256(device int8_t* Q, device int8_t* K, device T* V, devic
     float4 s21 = float4(float(Sc[24]), float(Sc[25]), float(Sc[26]), float(Sc[27])) * (q2s * ks1);
     float4 s30 = float4(float(Sc[20]), float(Sc[21]), float(Sc[22]), float(Sc[23])) * (q3s * ks0);
     float4 s31 = float4(float(Sc[28]), float(Sc[29]), float(Sc[30]), float(Sc[31])) * (q3s * ks1);
-    bool4 km0 = bool4(true), km1 = bool4(true);
-    if constexpr (KPAD) {
-      const device uchar* kv = kvalid + long(b) * Lk + kb;
-      km0 = bool4(kv[c0] != 0, kv[c0 + 1] != 0, kv[c0 + 2] != 0, kv[c0 + 3] != 0);
-      km1 = bool4(kv[c1] != 0, kv[c1 + 1] != 0, kv[c1 + 2] != 0, kv[c1 + 3] != 0);
-      s00 = select(float4(-FLT_MAX), s00, km0); s01 = select(float4(-FLT_MAX), s01, km1);
-      s10 = select(float4(-FLT_MAX), s10, km0); s11 = select(float4(-FLT_MAX), s11, km1);
-      s20 = select(float4(-FLT_MAX), s20, km0); s21 = select(float4(-FLT_MAX), s21, km1);
-      s30 = select(float4(-FLT_MAX), s30, km0); s31 = select(float4(-FLT_MAX), s31, km1);
-    }
 
     float4 mx0 = max(s00, s01), mx1 = max(s10, s11), mx2 = max(s20, s21), mx3 = max(s30, s31);
     float bm0 = max(max(mx0.x, mx0.y), max(mx0.z, mx0.w));
@@ -1767,20 +1727,20 @@ inline void attn_qk8_d256(device int8_t* Q, device int8_t* K, device T* V, devic
       }
     }
 
-    { float4 p0 = KPAD ? select(float4(0.0f), fast::exp2(s00 - mn0), km0) : fast::exp2(s00 - mn0);
-      float4 p1 = KPAD ? select(float4(0.0f), fast::exp2(s01 - mn0), km1) : fast::exp2(s01 - mn0);
+    { float4 p0 = fast::exp2(s00 - mn0);
+      float4 p1 = fast::exp2(s01 - mn0);
       *(threadgroup half4*)(Ps + r0 * BKV + c0) = half4(p0); *(threadgroup half4*)(Ps + r0 * BKV + c1) = half4(p1);
       float4 sp = p0 + p1; l0 = l0 * a0 + (sp.x + sp.y + sp.z + sp.w); }
-    { float4 p0 = KPAD ? select(float4(0.0f), fast::exp2(s10 - mn1), km0) : fast::exp2(s10 - mn1);
-      float4 p1 = KPAD ? select(float4(0.0f), fast::exp2(s11 - mn1), km1) : fast::exp2(s11 - mn1);
+    { float4 p0 = fast::exp2(s10 - mn1);
+      float4 p1 = fast::exp2(s11 - mn1);
       *(threadgroup half4*)(Ps + r1 * BKV + c0) = half4(p0); *(threadgroup half4*)(Ps + r1 * BKV + c1) = half4(p1);
       float4 sp = p0 + p1; l1 = l1 * a1 + (sp.x + sp.y + sp.z + sp.w); }
-    { float4 p0 = KPAD ? select(float4(0.0f), fast::exp2(s20 - mn2), km0) : fast::exp2(s20 - mn2);
-      float4 p1 = KPAD ? select(float4(0.0f), fast::exp2(s21 - mn2), km1) : fast::exp2(s21 - mn2);
+    { float4 p0 = fast::exp2(s20 - mn2);
+      float4 p1 = fast::exp2(s21 - mn2);
       *(threadgroup half4*)(Ps + r2 * BKV + c0) = half4(p0); *(threadgroup half4*)(Ps + r2 * BKV + c1) = half4(p1);
       float4 sp = p0 + p1; l2 = l2 * a2 + (sp.x + sp.y + sp.z + sp.w); }
-    { float4 p0 = KPAD ? select(float4(0.0f), fast::exp2(s30 - mn3), km0) : fast::exp2(s30 - mn3);
-      float4 p1 = KPAD ? select(float4(0.0f), fast::exp2(s31 - mn3), km1) : fast::exp2(s31 - mn3);
+    { float4 p0 = fast::exp2(s30 - mn3);
+      float4 p1 = fast::exp2(s31 - mn3);
       *(threadgroup half4*)(Ps + r3 * BKV + c0) = half4(p0); *(threadgroup half4*)(Ps + r3 * BKV + c1) = half4(p1);
       float4 sp = p0 + p1; l3 = l3 * a3 + (sp.x + sp.y + sp.z + sp.w); }
 
@@ -1793,17 +1753,12 @@ inline void attn_qk8_d256(device int8_t* Q, device int8_t* K, device T* V, devic
     auto tK_tail = tensor(Kp + long(kb) * D, dextents<int, 2>{D, kr}, array<int, 2>{1, D});
     qk.run(tQ, tK_tail, Sc);
 
-    bool4 mc0 = int4(c0, c0 + 1, c0 + 2, c0 + 3) < kr;
-    bool4 mc1 = int4(c1, c1 + 1, c1 + 2, c1 + 3) < kr;
+    const bool4 mc0 = int4(c0, c0 + 1, c0 + 2, c0 + 3) < kr;
+    const bool4 mc1 = int4(c1, c1 + 1, c1 + 2, c1 + 3) < kr;
     const float4 ks0 = float4(mc0.x ? ksp[kb + c0 + 0] : 0.0f, mc0.y ? ksp[kb + c0 + 1] : 0.0f,
                               mc0.z ? ksp[kb + c0 + 2] : 0.0f, mc0.w ? ksp[kb + c0 + 3] : 0.0f);
     const float4 ks1 = float4(mc1.x ? ksp[kb + c1 + 0] : 0.0f, mc1.y ? ksp[kb + c1 + 1] : 0.0f,
                               mc1.z ? ksp[kb + c1 + 2] : 0.0f, mc1.w ? ksp[kb + c1 + 3] : 0.0f);
-    if constexpr (KPAD) {
-      const device uchar* kv = kvalid + long(b) * Lk + kb;
-      mc0 = mc0 && bool4(mc0.x && kv[c0+0] != 0, mc0.y && kv[c0+1] != 0, mc0.z && kv[c0+2] != 0, mc0.w && kv[c0+3] != 0);
-      mc1 = mc1 && bool4(mc1.x && kv[c1+0] != 0, mc1.y && kv[c1+1] != 0, mc1.z && kv[c1+2] != 0, mc1.w && kv[c1+3] != 0);
-    }
 
     float4 s00 = select(float4(-FLT_MAX), float4(float(Sc[0]),  float(Sc[1]),  float(Sc[2]),  float(Sc[3]))  * (q0s * ks0), mc0);
     float4 s01 = select(float4(-FLT_MAX), float4(float(Sc[8]),  float(Sc[9]),  float(Sc[10]), float(Sc[11])) * (q0s * ks1), mc1);
@@ -1949,18 +1904,7 @@ kernel void attn_qk8_##S(device int8_t* Q [[buffer(0)]], device int8_t* K [[buff
   threadgroup half Ps[BQ * BKV]; \
   threadgroup float red[SG_COL * BQ]; \
   threadgroup int8_t Qs[BQ * D]; \
-  attn_qk8_d256<T, false>(Q, K, V, O, qs, ks, P, scale, nullptr, tgid, tid, sg, lane, Ps, red, Qs); \
-} \
-kernel void attn_qk8_##S##_kpad(device int8_t* Q [[buffer(0)]], device int8_t* K [[buffer(1)]], device T* V [[buffer(2)]], \
-                                device T* O [[buffer(3)]], const device float* qs [[buffer(4)]], const device float* ks [[buffer(5)]], \
-                                constant long* P [[buffer(6)]], constant float& scale [[buffer(7)]], \
-                                const device uchar* kvalid [[buffer(8)]], \
-                                uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
-                                uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
-  threadgroup half Ps[BQ * BKV]; \
-  threadgroup float red[SG_COL * BQ]; \
-  threadgroup int8_t Qs[BQ * D]; \
-  attn_qk8_d256<T, true>(Q, K, V, O, qs, ks, P, scale, kvalid, tgid, tid, sg, lane, Ps, red, Qs); \
+  attn_qk8_d256<T>(Q, K, V, O, qs, ks, P, scale, tgid, tid, sg, lane, Ps, red, Qs); \
 }
 KERNELS_I8_D256(bf16, bfloat)
 KERNELS_I8_D256(f16, half)
@@ -1994,65 +1938,46 @@ def _cap_ready(key, check):
     return _caps.kernel_ready(key, check)
 
 
-def will_use_i8(H, Lq, Hk, Lk, D, *, full_precision=False, fused_q=False):
+def will_use_i8(H, Lq, Hk, Lk, D, *, full_precision=False):
     """True when _flash will dispatch to the int8 QK^T kernel for these dimensions."""
     if not _use_i8 or full_precision or _full_precision.get():
         return False
     if not (D % 32 == 0 and D & (D // 32 - 1) == 0):
         return False
-    if D == 128:
-        thresh = 1792
-    elif D == 256:
-        thresh = 2560 if fused_q else 3072
-    else:
-        thresh = 4096
+    # INT8 QK^T pays O(H*Lq + Hk*Lk) Hadamard+quantize setup for O(H*Lq*Lk) compute savings;
+    # below the harmonic-length crossover bf16 is lossless and nearly as fast.
+    thresh = 1792 if D == 128 else 4096
     if H * Lq * Lk < thresh * (H * Lq + Hk * Lk):
         return False
     return _cap_ready(f"attention_i8_d{D}", lambda: _verify_i8(D))
 
 
-def _flash(q, k, v, scale, is_causal=False, kvalid=None):
-    """q: [B, H, Lq, D], k/v: [B, Hkv, Lk, D] (any strides, D contiguous) -> [B, Lq, H, D].
-    Optional kvalid: uint8 [B, Lk] (1=valid key, 0=padded) for D=256 key-padding masks."""
+def _flash(q, k, v, scale, is_causal=False):
+    """q: [B, H, Lq, D], k/v: [B, Hkv, Lk, D] (any strides, D contiguous) -> [B, Lq, H, D]."""
     D = q.shape[-1]
     if not is_causal and will_use_i8(q.shape[1], q.shape[2], k.shape[1], k.shape[2], D):
-        if kvalid is None:
-            return _flash_i8(q, k, v, scale)
-        if hasattr(_libs_i8[D], f"attn_qk8_{_SUFFIX[q.dtype]}_kpad"):
-            return _flash_i8(q, k, v, scale, kvalid=kvalid)
+        return _flash_i8(q, k, v, scale)
     if is_causal:
         return _flash_bf16(q, k, v, scale, is_causal=True)
-    if kvalid is not None:
-        return _flash_bf16(q, k, v, scale, kvalid=kvalid)
     return _flash_bf16(q, k, v, scale)
 
 
-def _flash_bf16(q, k, v, scale, is_causal=False, kvalid=None):
+def _flash_bf16(q, k, v, scale, is_causal=False):
     B, H, Lq, D = q.shape
     Hk, Lk = k.shape[1], k.shape[2]
     if D in (64, 128, 256) and q.storage_offset() % 4 != 0:
         q = q.contiguous()
     o = torch.empty(B, Lq, H, D, device=q.device, dtype=q.dtype)
     P = [Lq, Lk, H, H // Hk, *q.stride()[:3], *k.stride()[:3], *v.stride()[:3]]
-    if kvalid is not None:
-        kv = kvalid if (kvalid.dtype == torch.uint8 and kvalid.is_contiguous()) else kvalid.to(dtype=torch.uint8).contiguous()
-        kname = f"attn_{_SUFFIX[q.dtype]}_kpad"
-        getattr(_libs[D], kname)(
-            q, k, v, o, P, float(scale), kv, threads=(-(-Lq // 32) * H * 128, 1, B), group_size=(128, 1, 1))
-        return o
     kname = f"attn_{_SUFFIX[q.dtype]}{'_causal' if is_causal else ''}"
     getattr(_libs[D], kname)(
         q, k, v, o, P, float(scale), threads=(-(-Lq // 32) * H * 128, 1, B), group_size=(128, 1, 1))
     return o
 
 
-def _k_mean_i8(lib, sfx, k, kvalid=None):
+def _k_mean_i8(lib, sfx, k):
     B, Hk, Lk, D = k.shape
     dev = k.device
-    if kvalid is not None:
-        kv_f = kvalid.to(device=dev, dtype=torch.float32)
-        denom = kv_f.sum(dim=1, keepdim=True).clamp_min(1.0).view(B, 1, 1)
-        return ((k.float() * kv_f.view(B, 1, Lk, 1)).sum(dim=2) / denom).contiguous()
     k_strides = k.stride()[:3]
     if (D in (128, 256) and Lk >= 256 and hasattr(lib, "k_mean_p1_" + sfx)
             and k.storage_offset() % 4 == 0
@@ -2067,31 +1992,26 @@ def _k_mean_i8(lib, sfx, k, kvalid=None):
     return k.mean(2, dtype=torch.float32).contiguous()
 
 
-def _flash_i8_from_q(q8, qs, k, v, scale, kvalid=None):
+def _flash_i8_from_q(q8, qs, k, v, scale):
     """Run int8 QK^T attention using pre-quantized Q (q8 [B,H,Lq,D] int8, qs [B,H,Lq] fp32)."""
     B, H, Lq, D = q8.shape
     Hk, Lk = k.shape[1], k.shape[2]
     lib, sfx, dev = _libs_i8[D], _SUFFIX[v.dtype], v.device
     if D in (128, 256) and k.storage_offset() % 4 != 0:
         k = k.contiguous()
-    mk = _k_mean_i8(lib, sfx, k, kvalid=kvalid)
+    mk = _k_mean_i8(lib, sfx, k)
     k8 = torch.empty(B, Hk, Lk, D, device=dev, dtype=torch.int8)
     ks = torch.empty(B, Hk, Lk, device=dev)
     getattr(lib, "quant8_" + sfx)(k, k8, ks, mk, [Lk, Hk, *k.stride()[:3]], 1,
                                   threads=(B * Hk * Lk * 32, 1, 1), group_size=(256, 1, 1))
     o = torch.empty(B, Lq, H, D, device=dev, dtype=v.dtype)
     P = [Lq, Lk, H, H // Hk, *v.stride()[:3]]
-    if kvalid is not None:
-        kv = kvalid if (kvalid.dtype == torch.uint8 and kvalid.is_contiguous()) else kvalid.to(dtype=torch.uint8).contiguous()
-        getattr(lib, f"attn_qk8_{sfx}_kpad")(q8, k8, v, o, qs, ks, P, float(scale), kv,
-                                             threads=(-(-Lq // 32) * H * 128, 1, B), group_size=(128, 1, 1))
-    else:
-        getattr(lib, "attn_qk8_" + sfx)(q8, k8, v, o, qs, ks, P, float(scale),
-                                        threads=(-(-Lq // 32) * H * 128, 1, B), group_size=(128, 1, 1))
+    getattr(lib, "attn_qk8_" + sfx)(q8, k8, v, o, qs, ks, P, float(scale),
+                                    threads=(-(-Lq // 32) * H * 128, 1, B), group_size=(128, 1, 1))
     return o
 
 
-def _flash_i8(q, k, v, scale, kvalid=None):
+def _flash_i8(q, k, v, scale):
     """_flash with S = QK^T as int8 matmul2d (see _MSL_I8 / _MSL_I8_REGS_D128 / _MSL_I8_REGS_D256)."""
     B, H, Lq, D = q.shape
     Hk, Lk = k.shape[1], k.shape[2]
@@ -2101,7 +2021,7 @@ def _flash_i8(q, k, v, scale, kvalid=None):
             q = q.contiguous()
         if k.storage_offset() % 4 != 0:
             k = k.contiguous()
-    mk = _k_mean_i8(lib, sfx, k, kvalid=kvalid)
+    mk = _k_mean_i8(lib, sfx, k)
     q8 = torch.empty(B, H, Lq, D, device=dev, dtype=torch.int8)
     k8 = torch.empty(B, Hk, Lk, D, device=dev, dtype=torch.int8)
     qs = torch.empty(B, H, Lq, device=dev)
@@ -2111,13 +2031,8 @@ def _flash_i8(q, k, v, scale, kvalid=None):
     quant(k, k8, ks, mk, [Lk, Hk, *k.stride()[:3]], 1, threads=(B * Hk * Lk * 32, 1, 1), group_size=(256, 1, 1))
     o = torch.empty(B, Lq, H, D, device=dev, dtype=q.dtype)
     P = [Lq, Lk, H, H // Hk, *v.stride()[:3]]
-    if kvalid is not None:
-        kv = kvalid if (kvalid.dtype == torch.uint8 and kvalid.is_contiguous()) else kvalid.to(dtype=torch.uint8).contiguous()
-        getattr(lib, f"attn_qk8_{sfx}_kpad")(q8, k8, v, o, qs, ks, P, float(scale), kv,
-                                             threads=(-(-Lq // 32) * H * 128, 1, B), group_size=(128, 1, 1))
-    else:
-        getattr(lib, "attn_qk8_" + sfx)(q8, k8, v, o, qs, ks, P, float(scale),
-                                        threads=(-(-Lq // 32) * H * 128, 1, B), group_size=(128, 1, 1))
+    getattr(lib, "attn_qk8_" + sfx)(q8, k8, v, o, qs, ks, P, float(scale),
+                                    threads=(-(-Lq // 32) * H * 128, 1, B), group_size=(128, 1, 1))
     return o
 
 
@@ -2131,20 +2046,6 @@ def _check_i8_numerics(D):
         out = _flash_i8(q.to("mps"), k.to("mps"), v.to("mps"), D ** -0.5).cpu().float().transpose(1, 2)
         kr, vr = k.float().repeat_interleave(2, 1), v.float().repeat_interleave(2, 1)
         ref = torch.softmax(q.float() @ kr.transpose(-1, -2) * D ** -0.5, -1) @ vr
-        err = ((out - ref).norm() / ref.norm()).item()
-        if not err < 0.02:
-            return err
-    if D == 256 and hasattr(_libs_i8[D], "attn_qk8_bf16_kpad"):
-        q = torch.randn(2, 4, 70, D, generator=g).to(torch.bfloat16)
-        k, v = (torch.randn(2, 2, 150, D, generator=g).to(torch.bfloat16) for _ in range(2))
-        kv = torch.ones(2, 150, dtype=torch.uint8)
-        kv[0, :15] = 0
-        kv[1, 100:] = 0
-        out = _flash_i8(q.to("mps"), k.to("mps"), v.to("mps"), D ** -0.5, kvalid=kv.to("mps")).cpu().float().transpose(1, 2)
-        kr, vr = k.float().repeat_interleave(2, 1), v.float().repeat_interleave(2, 1)
-        sc = q.float() @ kr.transpose(-1, -2) * (D ** -0.5)
-        sc = sc.masked_fill(kv[:, None, None, :] == 0, float("-inf"))
-        ref = torch.softmax(sc, -1) @ vr
         err = ((out - ref).norm() / ref.norm()).item()
         if not err < 0.02:
             return err
@@ -2188,20 +2089,6 @@ def _check_bf16_numerics(D):
             mask = torch.ones(Lq, Lk, dtype=torch.bool).tril()
             scores = scores.masked_fill(~mask, float("-inf"))
         ref = torch.softmax(scores, -1) @ vr
-        err = ((out - ref).norm() / ref.norm()).item()
-        if not err < 0.01:
-            return err
-    if D == 256 and hasattr(_libs[D], "attn_bf16_kpad"):
-        q = torch.randn(2, 4, 70, D, generator=g).to(torch.bfloat16)
-        k, v = (torch.randn(2, 2, 150, D, generator=g).to(torch.bfloat16) for _ in range(2))
-        kv = torch.ones(2, 150, dtype=torch.uint8)
-        kv[0, :15] = 0
-        kv[1, 100:] = 0
-        out = _flash_bf16(q.to("mps"), k.to("mps"), v.to("mps"), D ** -0.5, kvalid=kv.to("mps")).cpu().float().transpose(1, 2)
-        kr, vr = k.float().repeat_interleave(2, 1), v.float().repeat_interleave(2, 1)
-        sc = q.float() @ kr.transpose(-1, -2) * (D ** -0.5)
-        sc = sc.masked_fill(kv[:, None, None, :] == 0, float("-inf"))
-        ref = torch.softmax(sc, -1) @ vr
         err = ((out - ref).norm() / ref.norm()).item()
         if not err < 0.01:
             return err

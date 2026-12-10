@@ -26,7 +26,6 @@ above; ASFP8_ATTENTION=off restores the stock estimate along with stock attentio
 """
 
 import sys
-import weakref
 
 import torch
 import torch.nn.functional as F
@@ -47,7 +46,6 @@ _installed = False
 _att_fast_ok = False
 _orig = {}
 _libs = {}
-_llm_cond_cache = weakref.WeakKeyDictionary()
 
 _SUFFIX = {torch.bfloat16: "bf16", torch.float16: "f16"}
 _MSL_TYPES = {torch.bfloat16: ("bf16", "bfloat"), torch.float16: ("f16", "half")}
@@ -636,31 +634,6 @@ def _norm_ok(norm, x, dim=None):
             and not getattr(norm, "weight_function", None) and not getattr(norm, "bias_function", None))
 
 
-class _KeyValidMask:
-    """Lightweight 1D key-padding mask carrier for Ideogram 4/4.6 padded text batches.
-    Valid tokens only attend to valid keys (kvalid == 1), matching stock block-diagonal segment
-    masking on all valid tokens (including all image tokens returned by _backbone) without
-    materializing a [B, 1, L, L] dense mask. Lazily builds the exact stock mask on fallback."""
-    __slots__ = ("kvalid", "L_text", "text_mask", "dtype", "_dense")
-
-    def __init__(self, kvalid, L_text, text_mask, dtype):
-        self.kvalid = kvalid
-        self.L_text = L_text
-        self.text_mask = text_mask
-        self.dtype = dtype
-        self._dense = None
-
-    def dense(self):
-        if self._dense is None:
-            B, L = self.kvalid.shape
-            dev = self.kvalid.device
-            segment_ids = torch.ones(B, L, dtype=torch.long, device=dev)
-            segment_ids[:, :self.L_text][self.text_mask[..., 0] == 0] = -1
-            m = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
-            self._dense = torch.zeros_like(m, dtype=self.dtype).masked_fill_(~m, -torch.finfo(self.dtype).max)
-        return self._dense
-
-
 def _att_eligible(att, x, attn_mask, freqs_cis, transformer_options):
     if not _att_fast_ok:
         return False
@@ -690,16 +663,12 @@ def _att_eligible(att, x, attn_mask, freqs_cis, transformer_options):
             and freqs_cis.shape[2] == 1 and freqs_cis.shape[3] == 128
             and freqs_cis.shape[4] == 2 and freqs_cis.shape[5] == 2):
         return False
-    if attn_mask is not None and not isinstance(attn_mask, _KeyValidMask):
+    if attn_mask is not None:
         return False
-    if not A._cap_ready("attention_d256", lambda: A._verify(256)):
-        return False
-    if isinstance(attn_mask, _KeyValidMask) and not hasattr(A._libs.get(256), f"attn_{_SUFFIX[x.dtype]}_kpad"):
-        return False
-    return True
+    return A._cap_ready("attention_d256", lambda: A._verify(256))
 
 
-def _fused_attn(x2, B, L, D, norm1, s_msa, att, attn_mask, freqs_cis):
+def _fused_attn(x2, B, L, D, norm1, s_msa, att, freqs_cis):
     from . import attention_mps as A
     d_qkv = _direct(x2, att.qkv)
     if d_qkv is not None:
@@ -716,21 +685,16 @@ def _fused_attn(x2, B, L, D, norm1, s_msa, att, attn_mask, freqs_cis):
         qkv = qkv.contiguous()
 
     H = att.num_heads
-    kvalid = attn_mask.kvalid if isinstance(attn_mask, _KeyValidMask) else None
     full_prec = not A.int8_allowed_by(getattr(att.comfy_attention, "config", None))
-    use_i8 = A.will_use_i8(H, L, H, L, 256, full_precision=full_prec, fused_q=True)
-    if use_i8 and kvalid is not None and not hasattr(A._libs_i8.get(256), f"attn_qk8_{_SUFFIX[x2.dtype]}_kpad"):
-        use_i8 = False
-
-    if use_i8:
+    if A.will_use_i8(H, L, H, L, 256, full_precision=full_prec):
         q8, qs, k, v = _qkv_rms_rope_bhld(qkv, B, L, H, att.norm_q, att.norm_k, freqs_cis, quant_q=True)
         del qkv
-        o = A._flash_i8_from_q(q8, qs, k, v, 256 ** -0.5, kvalid=kvalid)
+        o = A._flash_i8_from_q(q8, qs, k, v, 256 ** -0.5)
         del q8, qs, k, v
     else:
         q, k, v = _qkv_rms_rope_bhld(qkv, B, L, H, att.norm_q, att.norm_k, freqs_cis, quant_q=False)
         del qkv
-        o = A._flash_bf16(q, k, v, 256 ** -0.5, kvalid=kvalid)
+        o = A._flash_bf16(q, k, v, 256 ** -0.5)
         del q, k, v
     return att.o(o.view(B, L, D))
 
@@ -761,15 +725,11 @@ def _block_forward(self, x, attn_mask, freqs_cis, adaln_input, transformer_optio
     import comfy.model_management
     if (comfy.model_management.in_training or not fused_ok() or not _eligible(self, x, adaln_input)
             or not _ready()):
-        if isinstance(attn_mask, _KeyValidMask):
-            attn_mask = attn_mask.dense()
         return _orig["block"](self, x, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
     try:
         return _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options)
     except Exception as e:
         fused_failed("Ideogram 4 block", e)
-        if isinstance(attn_mask, _KeyValidMask):
-            attn_mask = attn_mask.dense()
         return _orig["block"](self, x, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
 
 
@@ -784,13 +744,12 @@ def _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options
     # attention: fast-path merges qkv norm/quant, RMSNorm+MRoPE+BHLD, and regS/INT8 flash attention
     att = self.attention
     if _att_eligible(att, x, attn_mask, freqs_cis, transformer_options):
-        attn_out = _fused_attn(x2, B, L, D, self.attention_norm1, s_msa, att, attn_mask, freqs_cis)
+        attn_out = _fused_attn(x2, B, L, D, self.attention_norm1, s_msa, att, freqs_cis)
     else:
-        raw_mask = attn_mask.dense() if isinstance(attn_mask, _KeyValidMask) else attn_mask
         h, q = _norm_scale(x2, self.attention_norm1, s_msa, L, quant_target(x2, att.qkv))
         h = h.view(B, L, D)
         with shared_activation(h, q):
-            attn_out = att(h, raw_mask, freqs_cis, transformer_options=transformer_options)
+            attn_out = att(h, attn_mask, freqs_cis, transformer_options=transformer_options)
         del h, q
 
     # x + tanh(gate) * RMSNorm(attn), then RMSNorm * (1 + scale) for w1 / w3 (one shared quantization)
@@ -833,171 +792,6 @@ def _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options
         f = f.contiguous()
     out, _, _ = _gres(xm, f, self.ffn_norm2, g_mlp, L)
     return out.view(B, L, D)
-
-
-def _tensor_sig(t, allow_slice_pin=False):
-    if t is None:
-        return None, None
-    st = t.untyped_storage()
-    if t.is_inference():
-        # Inference tensors have no _base or _version; pin the underlying storage only for
-        # sliced views (e.g. Edit-mode context[:, :-3]) so the storage stays valid across steps.
-        pin = allow_slice_pin and (t.numel() * t.element_size() < st.nbytes())
-        ref = ("s", st) if pin else ("w", weakref.ref(t))
-        ver = None
-    else:
-        owner = t._base if t._base is not None else t
-        ref = ("w", weakref.ref(owner))
-        ver = t._version
-    return ref, (
-        st._cdata,
-        st.data_ptr(),
-        st.nbytes(),
-        t.storage_offset(),
-        tuple(t.shape),
-        tuple(t.stride()),
-        t.dtype,
-        t.device,
-        ver,
-    )
-
-
-def _ref_match(a, b):
-    if a is None and b is None:
-        return True
-    if a is None or b is None or a[0] != b[0]:
-        return False
-    if a[0] == "s":
-        return a[1]._cdata == b[1]._cdata
-    oa, ob = a[1](), b[1]()
-    return oa is not None and oa is ob
-
-
-def _mod_sig(mod):
-    if (getattr(mod, "weight_function", None) or getattr(mod, "bias_function", None)
-            or mod._forward_hooks or mod._forward_pre_hooks or "forward" in mod.__dict__):
-        return None
-    w = getattr(mod, "weight", None)
-    if w is None or hasattr(w, "_qdata"):
-        return None
-    b = getattr(mod, "bias", None)
-    if b is not None and hasattr(b, "_qdata"):
-        return None
-    wr, wk = _tensor_sig(w)
-    br, bk = _tensor_sig(b)
-    return (wr, br), (wk, bk, getattr(mod, "eps", None))
-
-
-def _project_llm_cond(self, llm_features, text_mask_orig, text_mask_3d):
-    """Compute (and cache across denoising steps, up to 2 entries for CFG cond/uncond)
-    llm_cond_proj(llm_cond_norm(llm_features)), which has a 468 MB BF16 weight matrix."""
-    def _compute():
-        if text_mask_3d is None:
-            return self.llm_cond_proj(self.llm_cond_norm(llm_features))
-        return self.llm_cond_proj(self.llm_cond_norm(llm_features * text_mask_3d)) * text_mask_3d
-
-    if torch.is_grad_enabled():
-        return _compute()
-    ns = _mod_sig(self.llm_cond_norm)
-    ps = _mod_sig(self.llm_cond_proj)
-    if ns is None or ps is None:
-        return _compute()
-    fr, fk = _tensor_sig(llm_features, allow_slice_pin=True)
-    mr, mk = _tensor_sig(text_mask_orig, allow_slice_pin=True)
-    refs = (fr, mr, ns[0][0], ns[0][1], ps[0][0], ps[0][1])
-    key = (fk, mk, ns[1], ps[1])
-    cache = _llm_cond_cache.get(self)
-    if cache is not None:
-        for i, (ckey, crefs, cval) in enumerate(cache):
-            if ckey == key and all(_ref_match(r, cr) for r, cr in zip(refs, crefs)):
-                if i > 0:
-                    cache.insert(0, cache.pop(i))
-                return cval
-    val = _compute()
-    if cache is None:
-        cache = []
-        _llm_cond_cache[self] = cache
-    cache.insert(0, (key, refs, val))
-    if len(cache) > 2:
-        del cache[2:]
-    return val
-
-
-def _backbone_forward(self, llm_features, ref_tokens, img_tokens, t, position_ids, text_mask, transformer_options={}):
-    import comfy.ldm.ideogram4.model as im
-    import comfy.model_management as mm
-    import comfy.model_prefetch
-    if mm.in_training or not fused_ok():
-        return _orig["backbone"](self, llm_features, ref_tokens, img_tokens, t, position_ids, text_mask,
-                                 transformer_options=transformer_options)
-    B, L_img, _ = img_tokens.shape
-    device = img_tokens.device
-
-    t_cond = self.t_embedding(t, dtype=img_tokens.dtype)
-    if t.dim() == 1:
-        t_cond = t_cond.unsqueeze(1)
-    adaln_input = F.silu(self.adaln_proj(t_cond))
-
-    parts = []
-    L_text = 0
-    text_mask_orig = text_mask
-    if llm_features is not None:
-        L_text = llm_features.shape[1]
-        if text_mask is None:
-            parts.append(_project_llm_cond(self, llm_features, None, None))
-        else:
-            text_mask = text_mask.to(llm_features.dtype).unsqueeze(-1)
-            parts.append(_project_llm_cond(self, llm_features, text_mask_orig, text_mask))
-    if ref_tokens is not None:
-        parts.append(self.ref_latent_proj(ref_tokens))
-    parts.append(self.input_proj(img_tokens))
-    h = torch.cat(parts, dim=1)
-    del parts
-    L_cond = h.shape[1] - L_img
-
-    is_image = torch.zeros(h.shape[1], dtype=torch.long, device=device)
-    is_image[L_cond:] = 1
-    h = h + self.embed_image_indicator(is_image, out_dtype=h.dtype)
-    if self.reference_latent_indicator is not None:
-        is_ref = torch.zeros(h.shape[1], dtype=torch.long, device=device)
-        is_ref[L_text:L_cond] = 1
-        h = h + self.reference_latent_indicator(is_ref, out_dtype=h.dtype)
-
-    freqs_cis = im.precompute_freqs_cis(
-        self.head_dim, position_ids.transpose(0, 1), self.rope_theta,
-        rope_dims=self.mrope_section, interleaved_mrope=True, device=device,
-    )
-    freqs_cis = im._split_half_rope_matrix(freqs_cis)
-
-    attn_mask = None
-    if text_mask is not None:
-        from . import attention_mps as A
-        use_kpad = (
-            _att_fast_ok and h.device.type == "mps" and h.dtype == torch.bfloat16
-            and self.head_dim == 256 and A._installed and _ready()
-            and not (transformer_options and "optimized_attention_override" in transformer_options)
-            and A._cap_ready("attention_d256", lambda: A._verify(256))
-            and hasattr(A._libs.get(256), "attn_bf16_kpad")
-            and all(type(layer).forward is _block_forward and "forward" not in layer.__dict__
-                    and not layer._forward_pre_hooks for layer in self.layers)
-        )
-        if use_kpad:
-            kvalid = torch.ones(B, h.shape[1], dtype=torch.uint8, device=device)
-            kvalid[:, :L_text] = (text_mask[..., 0] != 0).to(torch.uint8)
-            attn_mask = _KeyValidMask(kvalid, L_text, text_mask, h.dtype)
-        else:
-            segment_ids = torch.ones(B, h.shape[1], dtype=torch.long, device=device)
-            segment_ids[:, :L_text][text_mask[..., 0] == 0] = im.SEQUENCE_PADDING_INDICATOR
-            attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
-            attn_mask = torch.zeros_like(attn_mask, dtype=h.dtype).masked_fill_(~attn_mask, -torch.finfo(h.dtype).max)
-
-    prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), device, transformer_options)
-    for layer in self.layers:
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, layer, h.dtype)
-        h = layer(h, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
-    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
-
-    return self.final_layer(h[:, L_cond:], adaln_input)
 
 
 _EST_KEY = "comfy.model_base:BaseModel.memory_required"
@@ -1046,9 +840,6 @@ def install():
     im.Ideogram4TransformerBlock.forward = _block_forward
     _orig["att"] = im.Ideogram4Attention.forward
     _att_fast_ok = _upstream.allow("comfy.ldm.ideogram4.model:Ideogram4Attention.forward", _orig["att"], TAG)
-    _orig["backbone"] = im.Ideogram4Transformer._backbone
-    if _upstream.allow("comfy.ldm.ideogram4.model:Ideogram4Transformer._backbone", _orig["backbone"], TAG):
-        im.Ideogram4Transformer._backbone = _backbone_forward
     _installed = True
     print(f"{TAG} Ideogram 4/4.6 block RMSNorm, adaLN scale/gate, residuals, SwiGLU and QKV+MRoPE attention "
           f"fused on MPS, quantizing for int8 projections/attention (self-check on first use).")

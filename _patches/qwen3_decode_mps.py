@@ -171,11 +171,32 @@ inline void i8_qkv_gemv_impl(
   const device T* bi;
   uint N, n0, per_n, has_b;
   if (sg_id < sg_q) {
-    n0 = sg_id * 4; N = Nq; B = Wq; D = Oq; ws = sq; bi = bq; per_n = uint(P[4]); has_b = uint(P[7]);
+    n0 = sg_id * 4;
+    N = Nq;
+    B = Wq;
+    D = Oq;
+    ws = sq;
+    bi = bq;
+    per_n = uint(P[4]);
+    has_b = uint(P[7]);
   } else if (sg_id < sg_q + sg_k) {
-    n0 = (sg_id - sg_q) * 4; N = Nk; B = Wk; D = Ok; ws = sk; bi = bk; per_n = uint(P[5]); has_b = uint(P[8]);
+    n0 = (sg_id - sg_q) * 4;
+    N = Nk;
+    B = Wk;
+    D = Ok;
+    ws = sk;
+    bi = bk;
+    per_n = uint(P[5]);
+    has_b = uint(P[8]);
   } else {
-    n0 = (sg_id - sg_q - sg_k) * 4; N = Nv; B = Wv; D = Ov; ws = sv; bi = bv; per_n = uint(P[6]); has_b = uint(P[9]);
+    n0 = (sg_id - sg_q - sg_k) * 4;
+    N = Nv;
+    B = Wv;
+    D = Ov;
+    ws = sv;
+    bi = bv;
+    per_n = uint(P[6]);
+    has_b = uint(P[9]);
   }
   if (n0 >= N) return;
   const uint nr = min(4u, N - n0);

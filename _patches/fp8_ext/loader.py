@@ -19,7 +19,8 @@ from .._extbuild import (  # noqa: F401  (re-exported for the build-lock tests)
     _clear_stale_lock,
     _cpp_load_guarded,
     default_nospace_root,
-    ensure_ninja,
+    find_ninja,
+    ninja_on_path,
     nospace_torch_lib,
     versioned_build_dir,
 )
@@ -50,9 +51,10 @@ def module():
         print("[fp8_ext] no Metal toolchain (xcrun); fp8-native disabled.")
         return None
 
-    # cpp_extension needs the ninja *binary* on PATH, and ComfyUI-Desktop often
-    # launches without homebrew/venv bins on it
-    if not ensure_ninja("[fp8_ext]", "fp8-native", which=shutil.which):
+    # cpp_extension runs the ninja *binary* from PATH, and ComfyUI-Desktop often
+    # launches without homebrew/venv bins on it: _prepare adds it for the build only
+    ninja_dir = find_ninja("[fp8_ext]", "fp8-native", which=shutil.which)
+    if ninja_dir is None:
         return None
 
     try:
@@ -76,7 +78,12 @@ def module():
     def _prepare():
         saved = cpp.TORCH_LIB_PATH
         cpp.TORCH_LIB_PATH = _nospace_torch_lib()
-        return lambda: setattr(cpp, "TORCH_LIB_PATH", saved)
+        path_undo = ninja_on_path(ninja_dir)
+
+        def undo():
+            cpp.TORCH_LIB_PATH = saved
+            path_undo()
+        return undo
 
     try:
         _mod = _cpp_load_guarded(

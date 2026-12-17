@@ -676,7 +676,14 @@ inline void act_rotq_2p_impl(const device T* x, device T* out, device char* q, d
       ov[0] = a_t; ov[1] = b_t;
     }
     const float4 a = float4(a_t), b = float4(b_t);
-    v[0]=a.x; v[1]=a.y; v[2]=a.z; v[3]=a.w; v[4]=b.x; v[5]=b.y; v[6]=b.z; v[7]=b.w;
+    v[0]=a.x;
+    v[1]=a.y;
+    v[2]=a.z;
+    v[3]=a.w;
+    v[4]=b.x;
+    v[5]=b.y;
+    v[6]=b.z;
+    v[7]=b.w;
     if (ROT) hadamard256_unscaled(v);
     #pragma clang loop unroll(full)
     for (short j = 0; j < 8; ++j) amax = max(amax, fabs(v[j]));
@@ -708,7 +715,14 @@ inline void act_rotq_2p_impl(const device T* x, device T* out, device char* q, d
       b_t = vec<T, 4>(situ4(float4(hv[1]), float4(gv[1])));
     }
     const float4 a = float4(a_t), b = float4(b_t);
-    v[0]=a.x; v[1]=a.y; v[2]=a.z; v[3]=a.w; v[4]=b.x; v[5]=b.y; v[6]=b.z; v[7]=b.w;
+    v[0]=a.x;
+    v[1]=a.y;
+    v[2]=a.z;
+    v[3]=a.w;
+    v[4]=b.x;
+    v[5]=b.y;
+    v[6]=b.z;
+    v[7]=b.w;
     if (ROT) hadamard256_unscaled(v);
     device char4* qv = (device char4*)(q + off);
     qv[0] = char4(clamp(rint(float4(v[0], v[1], v[2], v[3]) * inv), -127.0f, 127.0f));

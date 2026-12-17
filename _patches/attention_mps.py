@@ -270,10 +270,46 @@ inline void attn_regs_d128(device T* Q, device T* K, device T* V, device T* O,
     m0 = mn0; m1 = mn1; m2 = mn2; m3 = mn3;
 
     if (simd_any(mv0 || mv1 || mv2 || mv3)) {
-      if (mv0) { Oc[0]*=a0; Oc[1]*=a0; Oc[2]*=a0; Oc[3]*=a0; Oc[8]*=a0; Oc[9]*=a0; Oc[10]*=a0; Oc[11]*=a0; }
-      if (mv1) { Oc[4]*=a1; Oc[5]*=a1; Oc[6]*=a1; Oc[7]*=a1; Oc[12]*=a1; Oc[13]*=a1; Oc[14]*=a1; Oc[15]*=a1; }
-      if (mv2) { Oc[16]*=a2; Oc[17]*=a2; Oc[18]*=a2; Oc[19]*=a2; Oc[24]*=a2; Oc[25]*=a2; Oc[26]*=a2; Oc[27]*=a2; }
-      if (mv3) { Oc[20]*=a3; Oc[21]*=a3; Oc[22]*=a3; Oc[23]*=a3; Oc[28]*=a3; Oc[29]*=a3; Oc[30]*=a3; Oc[31]*=a3; }
+      if (mv0) {
+        Oc[0]*=a0;
+        Oc[1]*=a0;
+        Oc[2]*=a0;
+        Oc[3]*=a0;
+        Oc[8]*=a0;
+        Oc[9]*=a0;
+        Oc[10]*=a0;
+        Oc[11]*=a0;
+      }
+      if (mv1) {
+        Oc[4]*=a1;
+        Oc[5]*=a1;
+        Oc[6]*=a1;
+        Oc[7]*=a1;
+        Oc[12]*=a1;
+        Oc[13]*=a1;
+        Oc[14]*=a1;
+        Oc[15]*=a1;
+      }
+      if (mv2) {
+        Oc[16]*=a2;
+        Oc[17]*=a2;
+        Oc[18]*=a2;
+        Oc[19]*=a2;
+        Oc[24]*=a2;
+        Oc[25]*=a2;
+        Oc[26]*=a2;
+        Oc[27]*=a2;
+      }
+      if (mv3) {
+        Oc[20]*=a3;
+        Oc[21]*=a3;
+        Oc[22]*=a3;
+        Oc[23]*=a3;
+        Oc[28]*=a3;
+        Oc[29]*=a3;
+        Oc[30]*=a3;
+        Oc[31]*=a3;
+      }
     }
 
     float4 p00 = fast::exp2(s00 - mn0), p01 = fast::exp2(s01 - mn0);
@@ -348,10 +384,46 @@ inline void attn_regs_d128(device T* Q, device T* K, device T* V, device T* O,
     m0 = mn0; m1 = mn1; m2 = mn2; m3 = mn3;
 
     if (simd_any(mv0 || mv1 || mv2 || mv3)) {
-      if (mv0) { Oc[0]*=a0; Oc[1]*=a0; Oc[2]*=a0; Oc[3]*=a0; Oc[8]*=a0; Oc[9]*=a0; Oc[10]*=a0; Oc[11]*=a0; }
-      if (mv1) { Oc[4]*=a1; Oc[5]*=a1; Oc[6]*=a1; Oc[7]*=a1; Oc[12]*=a1; Oc[13]*=a1; Oc[14]*=a1; Oc[15]*=a1; }
-      if (mv2) { Oc[16]*=a2; Oc[17]*=a2; Oc[18]*=a2; Oc[19]*=a2; Oc[24]*=a2; Oc[25]*=a2; Oc[26]*=a2; Oc[27]*=a2; }
-      if (mv3) { Oc[20]*=a3; Oc[21]*=a3; Oc[22]*=a3; Oc[23]*=a3; Oc[28]*=a3; Oc[29]*=a3; Oc[30]*=a3; Oc[31]*=a3; }
+      if (mv0) {
+        Oc[0]*=a0;
+        Oc[1]*=a0;
+        Oc[2]*=a0;
+        Oc[3]*=a0;
+        Oc[8]*=a0;
+        Oc[9]*=a0;
+        Oc[10]*=a0;
+        Oc[11]*=a0;
+      }
+      if (mv1) {
+        Oc[4]*=a1;
+        Oc[5]*=a1;
+        Oc[6]*=a1;
+        Oc[7]*=a1;
+        Oc[12]*=a1;
+        Oc[13]*=a1;
+        Oc[14]*=a1;
+        Oc[15]*=a1;
+      }
+      if (mv2) {
+        Oc[16]*=a2;
+        Oc[17]*=a2;
+        Oc[18]*=a2;
+        Oc[19]*=a2;
+        Oc[24]*=a2;
+        Oc[25]*=a2;
+        Oc[26]*=a2;
+        Oc[27]*=a2;
+      }
+      if (mv3) {
+        Oc[20]*=a3;
+        Oc[21]*=a3;
+        Oc[22]*=a3;
+        Oc[23]*=a3;
+        Oc[28]*=a3;
+        Oc[29]*=a3;
+        Oc[30]*=a3;
+        Oc[31]*=a3;
+      }
     }
 
     float4 p00 = select(float4(0.0f), fast::exp2(s00 - mn0), m00), p01 = select(float4(0.0f), fast::exp2(s01 - mn0), m01);
@@ -822,19 +894,39 @@ inline void attn_regs_d256(device T* Q, device T* K, device T* V, device T* O,
     if (simd_any(mv0 || mv1 || mv2 || mv3)) {
       if (mv0) {
         #pragma clang loop unroll(full)
-        for (int g = 0; g < 32; g += 8) { Oc[g+0]*=a0; Oc[g+1]*=a0; Oc[g+2]*=a0; Oc[g+3]*=a0; }
+        for (int g = 0; g < 32; g += 8) {
+          Oc[g+0]*=a0;
+          Oc[g+1]*=a0;
+          Oc[g+2]*=a0;
+          Oc[g+3]*=a0;
+        }
       }
       if (mv1) {
         #pragma clang loop unroll(full)
-        for (int g = 4; g < 32; g += 8) { Oc[g+0]*=a1; Oc[g+1]*=a1; Oc[g+2]*=a1; Oc[g+3]*=a1; }
+        for (int g = 4; g < 32; g += 8) {
+          Oc[g+0]*=a1;
+          Oc[g+1]*=a1;
+          Oc[g+2]*=a1;
+          Oc[g+3]*=a1;
+        }
       }
       if (mv2) {
         #pragma clang loop unroll(full)
-        for (int g = 32; g < 64; g += 8) { Oc[g+0]*=a2; Oc[g+1]*=a2; Oc[g+2]*=a2; Oc[g+3]*=a2; }
+        for (int g = 32; g < 64; g += 8) {
+          Oc[g+0]*=a2;
+          Oc[g+1]*=a2;
+          Oc[g+2]*=a2;
+          Oc[g+3]*=a2;
+        }
       }
       if (mv3) {
         #pragma clang loop unroll(full)
-        for (int g = 36; g < 64; g += 8) { Oc[g+0]*=a3; Oc[g+1]*=a3; Oc[g+2]*=a3; Oc[g+3]*=a3; }
+        for (int g = 36; g < 64; g += 8) {
+          Oc[g+0]*=a3;
+          Oc[g+1]*=a3;
+          Oc[g+2]*=a3;
+          Oc[g+3]*=a3;
+        }
       }
     }
 
@@ -915,19 +1007,39 @@ inline void attn_regs_d256(device T* Q, device T* K, device T* V, device T* O,
     if (simd_any(mv0 || mv1 || mv2 || mv3)) {
       if (mv0) {
         #pragma clang loop unroll(full)
-        for (int g = 0; g < 32; g += 8) { Oc[g+0]*=a0; Oc[g+1]*=a0; Oc[g+2]*=a0; Oc[g+3]*=a0; }
+        for (int g = 0; g < 32; g += 8) {
+          Oc[g+0]*=a0;
+          Oc[g+1]*=a0;
+          Oc[g+2]*=a0;
+          Oc[g+3]*=a0;
+        }
       }
       if (mv1) {
         #pragma clang loop unroll(full)
-        for (int g = 4; g < 32; g += 8) { Oc[g+0]*=a1; Oc[g+1]*=a1; Oc[g+2]*=a1; Oc[g+3]*=a1; }
+        for (int g = 4; g < 32; g += 8) {
+          Oc[g+0]*=a1;
+          Oc[g+1]*=a1;
+          Oc[g+2]*=a1;
+          Oc[g+3]*=a1;
+        }
       }
       if (mv2) {
         #pragma clang loop unroll(full)
-        for (int g = 32; g < 64; g += 8) { Oc[g+0]*=a2; Oc[g+1]*=a2; Oc[g+2]*=a2; Oc[g+3]*=a2; }
+        for (int g = 32; g < 64; g += 8) {
+          Oc[g+0]*=a2;
+          Oc[g+1]*=a2;
+          Oc[g+2]*=a2;
+          Oc[g+3]*=a2;
+        }
       }
       if (mv3) {
         #pragma clang loop unroll(full)
-        for (int g = 36; g < 64; g += 8) { Oc[g+0]*=a3; Oc[g+1]*=a3; Oc[g+2]*=a3; Oc[g+3]*=a3; }
+        for (int g = 36; g < 64; g += 8) {
+          Oc[g+0]*=a3;
+          Oc[g+1]*=a3;
+          Oc[g+2]*=a3;
+          Oc[g+3]*=a3;
+        }
       }
     }
 
@@ -1347,10 +1459,46 @@ inline void attn_qk8_d128(device int8_t* Q, device int8_t* K, device T* V, devic
     m0 = mn0; m1 = mn1; m2 = mn2; m3 = mn3;
 
     if (simd_any(mv0 || mv1 || mv2 || mv3)) {
-      if (mv0) { Oc[0]*=a0; Oc[1]*=a0; Oc[2]*=a0; Oc[3]*=a0; Oc[8]*=a0; Oc[9]*=a0; Oc[10]*=a0; Oc[11]*=a0; }
-      if (mv1) { Oc[4]*=a1; Oc[5]*=a1; Oc[6]*=a1; Oc[7]*=a1; Oc[12]*=a1; Oc[13]*=a1; Oc[14]*=a1; Oc[15]*=a1; }
-      if (mv2) { Oc[16]*=a2; Oc[17]*=a2; Oc[18]*=a2; Oc[19]*=a2; Oc[24]*=a2; Oc[25]*=a2; Oc[26]*=a2; Oc[27]*=a2; }
-      if (mv3) { Oc[20]*=a3; Oc[21]*=a3; Oc[22]*=a3; Oc[23]*=a3; Oc[28]*=a3; Oc[29]*=a3; Oc[30]*=a3; Oc[31]*=a3; }
+      if (mv0) {
+        Oc[0]*=a0;
+        Oc[1]*=a0;
+        Oc[2]*=a0;
+        Oc[3]*=a0;
+        Oc[8]*=a0;
+        Oc[9]*=a0;
+        Oc[10]*=a0;
+        Oc[11]*=a0;
+      }
+      if (mv1) {
+        Oc[4]*=a1;
+        Oc[5]*=a1;
+        Oc[6]*=a1;
+        Oc[7]*=a1;
+        Oc[12]*=a1;
+        Oc[13]*=a1;
+        Oc[14]*=a1;
+        Oc[15]*=a1;
+      }
+      if (mv2) {
+        Oc[16]*=a2;
+        Oc[17]*=a2;
+        Oc[18]*=a2;
+        Oc[19]*=a2;
+        Oc[24]*=a2;
+        Oc[25]*=a2;
+        Oc[26]*=a2;
+        Oc[27]*=a2;
+      }
+      if (mv3) {
+        Oc[20]*=a3;
+        Oc[21]*=a3;
+        Oc[22]*=a3;
+        Oc[23]*=a3;
+        Oc[28]*=a3;
+        Oc[29]*=a3;
+        Oc[30]*=a3;
+        Oc[31]*=a3;
+      }
     }
 
     float4 p00 = fast::exp2(s00 - mn0), p01 = fast::exp2(s01 - mn0);
@@ -1422,10 +1570,46 @@ inline void attn_qk8_d128(device int8_t* Q, device int8_t* K, device T* V, devic
     m0 = mn0; m1 = mn1; m2 = mn2; m3 = mn3;
 
     if (simd_any(mv0 || mv1 || mv2 || mv3)) {
-      if (mv0) { Oc[0]*=a0; Oc[1]*=a0; Oc[2]*=a0; Oc[3]*=a0; Oc[8]*=a0; Oc[9]*=a0; Oc[10]*=a0; Oc[11]*=a0; }
-      if (mv1) { Oc[4]*=a1; Oc[5]*=a1; Oc[6]*=a1; Oc[7]*=a1; Oc[12]*=a1; Oc[13]*=a1; Oc[14]*=a1; Oc[15]*=a1; }
-      if (mv2) { Oc[16]*=a2; Oc[17]*=a2; Oc[18]*=a2; Oc[19]*=a2; Oc[24]*=a2; Oc[25]*=a2; Oc[26]*=a2; Oc[27]*=a2; }
-      if (mv3) { Oc[20]*=a3; Oc[21]*=a3; Oc[22]*=a3; Oc[23]*=a3; Oc[28]*=a3; Oc[29]*=a3; Oc[30]*=a3; Oc[31]*=a3; }
+      if (mv0) {
+        Oc[0]*=a0;
+        Oc[1]*=a0;
+        Oc[2]*=a0;
+        Oc[3]*=a0;
+        Oc[8]*=a0;
+        Oc[9]*=a0;
+        Oc[10]*=a0;
+        Oc[11]*=a0;
+      }
+      if (mv1) {
+        Oc[4]*=a1;
+        Oc[5]*=a1;
+        Oc[6]*=a1;
+        Oc[7]*=a1;
+        Oc[12]*=a1;
+        Oc[13]*=a1;
+        Oc[14]*=a1;
+        Oc[15]*=a1;
+      }
+      if (mv2) {
+        Oc[16]*=a2;
+        Oc[17]*=a2;
+        Oc[18]*=a2;
+        Oc[19]*=a2;
+        Oc[24]*=a2;
+        Oc[25]*=a2;
+        Oc[26]*=a2;
+        Oc[27]*=a2;
+      }
+      if (mv3) {
+        Oc[20]*=a3;
+        Oc[21]*=a3;
+        Oc[22]*=a3;
+        Oc[23]*=a3;
+        Oc[28]*=a3;
+        Oc[29]*=a3;
+        Oc[30]*=a3;
+        Oc[31]*=a3;
+      }
     }
 
     float4 p00 = select(float4(0.0f), fast::exp2(s00 - mn0), mc0), p01 = select(float4(0.0f), fast::exp2(s01 - mn0), mc1);
@@ -1711,19 +1895,39 @@ inline void attn_qk8_d256(device int8_t* Q, device int8_t* K, device T* V, devic
     if (simd_any(mv0 || mv1 || mv2 || mv3)) {
       if (mv0) {
         #pragma clang loop unroll(full)
-        for (int g = 0; g < 32; g += 8) { Oc[g+0]*=a0; Oc[g+1]*=a0; Oc[g+2]*=a0; Oc[g+3]*=a0; }
+        for (int g = 0; g < 32; g += 8) {
+          Oc[g+0]*=a0;
+          Oc[g+1]*=a0;
+          Oc[g+2]*=a0;
+          Oc[g+3]*=a0;
+        }
       }
       if (mv1) {
         #pragma clang loop unroll(full)
-        for (int g = 4; g < 32; g += 8) { Oc[g+0]*=a1; Oc[g+1]*=a1; Oc[g+2]*=a1; Oc[g+3]*=a1; }
+        for (int g = 4; g < 32; g += 8) {
+          Oc[g+0]*=a1;
+          Oc[g+1]*=a1;
+          Oc[g+2]*=a1;
+          Oc[g+3]*=a1;
+        }
       }
       if (mv2) {
         #pragma clang loop unroll(full)
-        for (int g = 32; g < 64; g += 8) { Oc[g+0]*=a2; Oc[g+1]*=a2; Oc[g+2]*=a2; Oc[g+3]*=a2; }
+        for (int g = 32; g < 64; g += 8) {
+          Oc[g+0]*=a2;
+          Oc[g+1]*=a2;
+          Oc[g+2]*=a2;
+          Oc[g+3]*=a2;
+        }
       }
       if (mv3) {
         #pragma clang loop unroll(full)
-        for (int g = 36; g < 64; g += 8) { Oc[g+0]*=a3; Oc[g+1]*=a3; Oc[g+2]*=a3; Oc[g+3]*=a3; }
+        for (int g = 36; g < 64; g += 8) {
+          Oc[g+0]*=a3;
+          Oc[g+1]*=a3;
+          Oc[g+2]*=a3;
+          Oc[g+3]*=a3;
+        }
       }
     }
 
@@ -1801,19 +2005,39 @@ inline void attn_qk8_d256(device int8_t* Q, device int8_t* K, device T* V, devic
     if (simd_any(mv0 || mv1 || mv2 || mv3)) {
       if (mv0) {
         #pragma clang loop unroll(full)
-        for (int g = 0; g < 32; g += 8) { Oc[g+0]*=a0; Oc[g+1]*=a0; Oc[g+2]*=a0; Oc[g+3]*=a0; }
+        for (int g = 0; g < 32; g += 8) {
+          Oc[g+0]*=a0;
+          Oc[g+1]*=a0;
+          Oc[g+2]*=a0;
+          Oc[g+3]*=a0;
+        }
       }
       if (mv1) {
         #pragma clang loop unroll(full)
-        for (int g = 4; g < 32; g += 8) { Oc[g+0]*=a1; Oc[g+1]*=a1; Oc[g+2]*=a1; Oc[g+3]*=a1; }
+        for (int g = 4; g < 32; g += 8) {
+          Oc[g+0]*=a1;
+          Oc[g+1]*=a1;
+          Oc[g+2]*=a1;
+          Oc[g+3]*=a1;
+        }
       }
       if (mv2) {
         #pragma clang loop unroll(full)
-        for (int g = 32; g < 64; g += 8) { Oc[g+0]*=a2; Oc[g+1]*=a2; Oc[g+2]*=a2; Oc[g+3]*=a2; }
+        for (int g = 32; g < 64; g += 8) {
+          Oc[g+0]*=a2;
+          Oc[g+1]*=a2;
+          Oc[g+2]*=a2;
+          Oc[g+3]*=a2;
+        }
       }
       if (mv3) {
         #pragma clang loop unroll(full)
-        for (int g = 36; g < 64; g += 8) { Oc[g+0]*=a3; Oc[g+1]*=a3; Oc[g+2]*=a3; Oc[g+3]*=a3; }
+        for (int g = 36; g < 64; g += 8) {
+          Oc[g+0]*=a3;
+          Oc[g+1]*=a3;
+          Oc[g+2]*=a3;
+          Oc[g+3]*=a3;
+        }
       }
     }
 

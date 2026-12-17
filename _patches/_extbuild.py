@@ -57,26 +57,38 @@ def nospace_torch_lib(root):
     return link
 
 
-def ensure_ninja(tag, disabled_label, which=None):
-    """Ensure the `ninja` binary is discoverable on PATH (falling back to the pip `ninja` package)."""
+def find_ninja(tag, disabled_label, which=None):
+    """Where torch's builder can run the `ninja` binary from, without changing PATH.
+
+    "" when ninja is already on PATH; the pip `ninja` package's folder when only that has it
+    (ComfyUI-Desktop often starts without homebrew or venv folders on PATH); None when
+    neither does, and the build stays off.
+    """
     if which is None:
         which = shutil.which
-    if which("ninja") is None:
-        try:
-            import ninja  # ships a bundled `ninja` executable
-            bin_dir = getattr(ninja, "BIN_DIR", None) or os.path.join(
-                os.path.dirname(ninja.__file__), "data", "bin"
-            )
-            if os.path.isdir(bin_dir):
-                _env.prepend_path(bin_dir)
-        except Exception as e:
-            print(f"{tag} ninja not importable ({e!r}); {disabled_label} disabled.")
-            return False
-    if which("ninja") is None:
-        print(f"{tag} ninja binary not found on PATH; {disabled_label} disabled "
-              "(pip install ninja into the ComfyUI venv).")
-        return False
-    return True
+    if which("ninja") is not None:
+        return ""
+    try:
+        import ninja  # ships a bundled `ninja` executable
+        bin_dir = getattr(ninja, "BIN_DIR", None) or os.path.join(
+            os.path.dirname(ninja.__file__), "data", "bin"
+        )
+    except Exception as e:
+        print(f"{tag} ninja not importable ({e!r}); {disabled_label} disabled.")
+        return None
+    if os.path.isdir(bin_dir) and which("ninja", path=bin_dir) is not None:
+        return bin_dir
+    print(f"{tag} ninja binary not found on PATH; {disabled_label} disabled "
+          "(pip install ninja into the ComfyUI venv).")
+    return None
+
+
+def ninja_on_path(ninja_dir):
+    """For one build: put ninja_dir first on PATH (torch runs `ninja` from PATH) and return
+    the undo. Nothing changes when ninja is already on PATH."""
+    if not ninja_dir:
+        return lambda: None
+    return _env.prepend_path_temporarily(ninja_dir)
 
 
 def versioned_build_dir(root, prefix, torch_version, src_path):

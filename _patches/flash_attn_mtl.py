@@ -14,24 +14,21 @@ from . import _env
 
 TAG = "[AppleSilicon-int8-Fast/flash]"
 
-# the old node's env knobs, kept working
+# the old node's names for mtlflashattn's settings, kept working; the new name wins
 _LEGACY_ENV = {
-    "APPLESILICON_FP8_SDPA": "MTLFLASHATTN_SDPA",
-    "APPLESILICON_FP8_SDPA_MIN_GB": "MTLFLASHATTN_SDPA_MIN_GB",
+    "MTLFLASHATTN_SDPA": "APPLESILICON_FP8_SDPA",
+    "MTLFLASHATTN_SDPA_MIN_GB": "APPLESILICON_FP8_SDPA_MIN_GB",
 }
 
 
-def _alias_legacy_env():
-    """Mirror the legacy vars onto the new names, unless the new one is already set."""
-    for old, new in _LEGACY_ENV.items():
-        val = _env.get(old)
-        if val is not None and not _env.has(new):
-            _env.put(new, val)
+def _legacy(name):
+    """The old node's value for a setting mtlflashattn reads as `name`, when only the old name is set."""
+    if _env.get(name) is not None:
+        return None  # mtlflashattn reads the new name itself
+    return _env.get(_LEGACY_ENV[name])
 
 
 def install():
-    _alias_legacy_env()
-
     try:
         import torch
     except Exception:
@@ -58,10 +55,16 @@ def install():
         print(f"{TAG} flash_attn shim failed to install ({e})", flush=True)
 
     sdpa_on = False
-    try:
-        sdpa_on = mfa_sdpa.install()
-    except Exception as e:
-        print(f"{TAG} SDPA patch failed to install ({e})", flush=True)
+    legacy_off = (_legacy("MTLFLASHATTN_SDPA") or "").lower() in ("off", "0", "false")
+    legacy_gb = _legacy("MTLFLASHATTN_SDPA_MIN_GB")
+    if not legacy_off:
+        try:
+            if legacy_gb is None:
+                sdpa_on = mfa_sdpa.install()
+            else:
+                sdpa_on = mfa_sdpa.install(min_score_gb=float(legacy_gb))
+        except Exception as e:
+            print(f"{TAG} SDPA patch failed to install ({e})", flush=True)
 
     parts = []
     if shim_on:
@@ -71,7 +74,7 @@ def install():
             "F.scaled_dot_product_attention -> mtlflashattn on MPS "
             f"(correctness>={_env.get('MTLFLASHATTN_SDPA_MIN_SEQ', '4096')} tok, "
             f"fast-tier>={_env.get('MTLFLASHATTN_SDPA_FAST_MIN_SEQ', '1024')} tok, "
-            f"oom>={_env.get('MTLFLASHATTN_SDPA_MIN_GB', '12')} GB)"
+            f"oom>={legacy_gb or _env.get('MTLFLASHATTN_SDPA_MIN_GB', '12')} GB)"
         )
     if parts:
         print(f"{TAG} {'; '.join(parts)}.", flush=True)
@@ -79,6 +82,6 @@ def install():
         # already active (the shim can auto-load via .pth) or killed by env
         print(
             f"{TAG} mtlflashattn present; flash_attn/SDPA already active or "
-            f"disabled via env (MTLFLASHATTN_SHIM/MTLFLASHATTN_SDPA).",
+            f"disabled via env (MTLFLASHATTN_SHIM/MTLFLASHATTN_SDPA/APPLESILICON_FP8_SDPA).",
             flush=True,
         )

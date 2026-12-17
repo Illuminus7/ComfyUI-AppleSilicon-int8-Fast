@@ -17,7 +17,7 @@ Alternative: Open the terminal, cd to your custom nodes folder, type git clone h
 
 The kernels are tuned on an M5 Max. Smaller M5 chips run the same kernels with fewer GPU cores; they should get the same relative speedups, but the large models (MiniMax H3 needs about 40 GB) won't fit in their memory.
 
-This was tested with ComfyUI v0.43 to v0.48 and PyTorch 2.13 to 2.15. Future updates may break compatibility. Some speedups replace ComfyUI functions with fused versions of the same code; if a ComfyUI update changes one of them, the console says so at startup. Set `ASFP8_UPSTREAM_STRICT=1` to use ComfyUI's own code for those until the node is updated.
+This was tested with ComfyUI v0.43 to v0.49 and PyTorch 2.13 to 2.15. Future updates may break compatibility. Some speedups replace ComfyUI functions with fused versions of the same code; if a ComfyUI update changes one of them, the console says so at startup. Set `ASFP8_UPSTREAM_STRICT=1` to use ComfyUI's own code for those until the node is updated.
 
 No startup arguments are needed (Comfy Desktop's default `--enable-manager` is fine). Memory-related arguments are not recommended.
 

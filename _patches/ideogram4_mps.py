@@ -648,7 +648,9 @@ def _att_eligible(att, x, attn_mask, freqs_cis, transformer_options):
         return False
     if getattr(att.comfy_attention, "function", None) is not None:
         return False
-    if transformer_options and "optimized_attention_override" in transformer_options:
+    if transformer_options and ("optimized_attention_override" in transformer_options
+                                or transformer_options.get("torus")):
+        # torus: Seamless Tiling (0.49) wraps keys inside ComfyUI's attention wrapper
         return False
     import comfy.ldm.modules.attention as comfy_attn
     if comfy_attn.get_attn_precision(None, x.dtype) == torch.float32:

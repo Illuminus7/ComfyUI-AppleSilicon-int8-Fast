@@ -39,7 +39,7 @@ KNOWN = {
     "comfy.ldm.minimax.model:DiTBlock.forward": {'ca90247f13b6f25e', 'b1fa4d333c286494'},  # 0.48: MLP chunked above MLP_CHUNK_TOKENS, mirrored
     "comfy.ldm.minimax.model:MLP.forward": {'a6c5843e11cc93f8'},
     "comfy.ops:_swiglu_eager": {'2b605fc7d2923eba'},
-    "comfy.ops:linear_input_act": {'90629ba3f2377d69', 'ceece72af1b2151a'},
+    "comfy.ops:linear_input_act": {'90629ba3f2377d69', 'ceece72af1b2151a', '2895b1598e87b45b'},  # 0.49: quantized weight in another dtype takes linear(); our wrapper defers to it for layers it doesn't own
     "comfy.ops:cast_bias_weight": {'3087124193c2f60a', '6a143417babde174', 'fd9c0e228996d393'},
     "comfy.ops:mixed_precision_ops.<locals>.MixedPrecisionOps.Linear.forward": {'7983e1c0c6d27aca'},
     "comfy.weight_adapter.bypass:BypassForwardHook._bypass_forward": {'197b0d1c951fa50c'},

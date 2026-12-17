@@ -346,9 +346,18 @@ def test_fused_attention_matches_stock(IG, monkeypatch):
     tmask[0, :6] = 0.0
     tmask[1, :2] = 0.0
 
+    import inspect
+    takes_grid = "grid" in inspect.signature(im.Ideogram4Transformer._backbone).parameters
+
+    def backbone(mask, **opts):
+        # 0.49 added the latent grid (gh, gw) for Seamless Tiling; pos above is a 6x8 grid
+        args = (llm, None, img, t, pos, mask) + (((6, 8),) if takes_grid else ())
+        return model._backbone(*args, transformer_options=dict(opts))
+
     with torch.inference_mode():
-        ref = model._backbone(llm, None, img, t, pos, None)
-        ref_masked = model._backbone(llm, None, img, t, pos, tmask)
+        ref = backbone(None)
+        ref_masked = backbone(tmask)
+        ref_tiled = backbone(None, seamless_tiling=(True, True)) if takes_grid else None
 
     calls = []
     fused_attn = IG._fused_attn
@@ -359,15 +368,21 @@ def test_fused_attention_matches_stock(IG, monkeypatch):
     monkeypatch.setattr(A, "_use_i8", False)
     monkeypatch.setattr(im.Ideogram4TransformerBlock, "forward", IG._block_forward)
     with torch.inference_mode():
-        got = model._backbone(llm, None, img, t, pos, None)
+        got = backbone(None)
         assert len(calls) == 2 and _err(got, ref) < 0.015
 
         monkeypatch.setattr(A, "will_use_i8", lambda *a, full_precision=False: not full_precision)
-        got_i8 = model._backbone(llm, None, img, t, pos, None)
+        got_i8 = backbone(None)
         assert len(calls) == 4 and _err(got_i8, ref) < 0.03
 
-        got_masked = model._backbone(llm, None, img, t, pos, tmask)
+        got_masked = backbone(tmask)
         assert len(calls) == 4 and _err(got_masked, ref_masked) < 0.015
+
+        if ref_tiled is not None:
+            # Seamless Tiling wraps attention in ComfyUI's wrapper: the fused attention must step aside
+            got_tiled = backbone(None, seamless_tiling=(True, True))
+            assert len(calls) == 4 and _err(got_tiled, ref_tiled) < 0.015
+            assert _err(ref_tiled, ref) > 0.015, "seamless tiling did not change the stock output"
 
         blk = model.layers[0]
         x_t, _, freqs_t = _inputs(2, 40)
@@ -375,3 +390,4 @@ def test_fused_attention_matches_stock(IG, monkeypatch):
         assert not IG._att_eligible(blk.attention, x_t, torch.zeros(2, 1, 40, 40, device="mps"), freqs_t, {})
         assert not IG._att_eligible(blk.attention, x_t, None, freqs_t,
                                     {"optimized_attention_override": lambda *a, **k: None})
+        assert not IG._att_eligible(blk.attention, x_t, None, freqs_t, {"torus": [object()]})

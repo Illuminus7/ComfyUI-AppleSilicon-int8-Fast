@@ -6,8 +6,11 @@ pooled tail) with shaders: one pass pools each 64-token block, the routing and t
 tail of every query block come from small block-level tensor ops, and a flash kernel
 starts each query tile's online softmax from that pooled state and visits only the key
 blocks routed exact. MiniMax H3 takes the node's generic attention-override path here
-(its chunked qkv producer is CUDA-only). DEFAULT ON where the shaders build and pass their
-self-check; ASFP8_SOL_ATTN=off disables.
+(its chunked qkv producer is CUDA-only). Spark-Attn (the node's spark-attn method,
+``key_order_from``), CUDA-only in comfy_kitchen, runs here too: each head's rows are regrouped
+so blocks hold similar keys (GPU-only PCA splits), a permute shader reorders q/k/v, the same
+flash kernel runs with the tail scored per query row, and the rows go back. DEFAULT ON where
+the shaders build and pass their self-check; ASFP8_SOL_ATTN=off disables.
 """
 
 import sys
@@ -32,7 +35,7 @@ constant constexpr int BQ = 32, BKV = 64, NSG = 4, D = 128, BLOCK = 64;
 constant constexpr int TPR = NSG * 32 / BQ, CPT = BKV / TPR;
 constant constexpr int OCAP = BQ * D / (NSG * 32);
 
-// P = {T, H, n, q strides (b, t, h), k strides, v strides}; q/k/v [B, T, H, 128]
+// P = {T, H, n, q strides (b, t, h), k strides, v strides, summary tiles}; q/k/v [B, T, H, 128]
 // per (b, h, 64-block): centroid (mean q), kc (mean k), vc (sum v), fp32 [B*H, n, D]
 template <typename T>
 inline void pool(const device T* Q, const device T* K, const device T* V, device float* qc, device float* kc,
@@ -62,9 +65,10 @@ template <typename T>
 inline void sattn(device T* Q, device T* K, device T* V, device T* O, constant long* P,
                   const device uchar* mask, const device float* kmean, const device float* pm,
                   const device float* pl, const device float* po, float scale,
+                  device T* KS, device T* VS, const device float* lb,
                   uint3 tgid, uint tid, threadgroup float* Ss, threadgroup half* Ps,
                   threadgroup T* Qs, threadgroup float* rowbuf, threadgroup uint* rescale) {
-  const int Tn = P[0], H = P[1], n = P[2];
+  const int Tn = P[0], H = P[1], n = P[2], nsum = int(P[12]);
   const int b = tgid.z, tiles = (Tn + BQ - 1) / BQ, h = int(tgid.x) / tiles, q0 = int(tgid.x) % tiles * BQ;
   const int qr = min(BQ, Tn - q0), qb = q0 / BLOCK, bh = b * H + h;
   device T* Qp = Q + long(b) * P[3] + long(q0) * P[4] + long(h) * P[5];
@@ -114,10 +118,32 @@ inline void sattn(device T* Q, device T* K, device T* V, device T* O, constant l
   float m = pm[pr_], l = pl[pr_];
   const float sl2 = scale * M_LOG2E_F;
   int it = 0;
-  for (int kb = 0; kb < n; ++kb) {
-    if (!mrow[kb]) continue;   // uniform over the tile: all its rows share one query block
-    const int k0 = kb * BLOCK, kr = min(BKV, Tn - k0);
-    auto tK = tensor(Kp + long(k0) * ksl, dextents<int, 2>{D, kr}, array<int, 2>{1, int(ksl)});
+  // Per-row tail (Spark): the first nsum iterations attend each row to the block summary keys
+  // KS (centred mean keys) with values VS (mean values) and log2(block length) as a bias, skipping
+  // the blocks this query block routes exact; then the exact blocks as usual.
+  device T* KSb = KS + long(bh) * n * D;
+  device T* VSb = VS + long(bh) * n * D;
+  for (int i = 0; i < nsum + n; ++i) {
+    const bool summ = i < nsum;
+    int kr, st = 0;
+    device T* Kt;
+    device T* Vt;
+    long kst, vst;
+    if (summ) {
+      st = i * BKV;
+      kr = min(BKV, n - st);
+      bool any = false;
+      for (int j = 0; j < kr; ++j) any = any || !mrow[st + j];
+      if (!any) continue;
+      Kt = KSb + long(st) * D; Vt = VSb + long(st) * D; kst = D; vst = D;
+    } else {
+      const int kb = i - nsum;
+      if (!mrow[kb]) continue;   // uniform over the tile: all its rows share one query block
+      const int k0 = kb * BLOCK;
+      kr = min(BKV, Tn - k0);
+      Kt = Kp + long(k0) * ksl; Vt = Vp + long(k0) * vsl; kst = ksl; vst = vsl;
+    }
+    auto tK = tensor(Kt, dextents<int, 2>{D, kr}, array<int, 2>{1, int(kst)});
     qk.run(tQ, tK, tS);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) rescale[(it + 1) & 1] = 0;
@@ -128,8 +154,11 @@ inline void sattn(device T* Q, device T* K, device T* V, device T* O, constant l
       sv[4 * j] = t.x; sv[4 * j + 1] = t.y; sv[4 * j + 2] = t.z; sv[4 * j + 3] = t.w;
     }
     float bm = -FLT_MAX;
+    bool live[CPT];
     for (int j = 0; j < CPT; ++j) {
-      sv[j] = (c0 + j < kr) ? (sv[j] - qkm) * sl2 : -FLT_MAX;
+      const int c = c0 + j;
+      live[j] = c < kr && (!summ || !mrow[st + c]);
+      sv[j] = live[j] ? (summ ? sv[j] * sl2 + lb[st + c] : (sv[j] - qkm) * sl2) : -FLT_MAX;
       bm = max(bm, sv[j]);
     }
     for (int o = 1; o < TPR; o <<= 1) bm = max(bm, simd_shuffle_xor(bm, ushort(o)));
@@ -139,10 +168,9 @@ inline void sattn(device T* Q, device T* K, device T* V, device T* O, constant l
     m = mn;
     float bs = 0.0f;
     threadgroup half4* pw = (threadgroup half4*)(Ps + row * BKV + c0);
-    if (kr < BKV) {
+    if (kr < BKV || summ) {
       for (int j = 0; j < CPT / 4; ++j) {
-        const int base_c = c0 + 4 * j;
-        const bool4 mc = int4(base_c, base_c + 1, base_c + 2, base_c + 3) < kr;
+        const bool4 mc = bool4(live[4 * j], live[4 * j + 1], live[4 * j + 2], live[4 * j + 3]);
         const float4 p = select(float4(0.0f),
                                 float4(fast::exp2(sv[4 * j] - mn), fast::exp2(sv[4 * j + 1] - mn),
                                        fast::exp2(sv[4 * j + 2] - mn), fast::exp2(sv[4 * j + 3] - mn)),
@@ -170,7 +198,7 @@ inline void sattn(device T* Q, device T* K, device T* V, device T* O, constant l
       for (uint16_t i = 0; i < OCAP; ++i) Oc[i] *= rowbuf[orow[i]];
     }
     auto tP = tensor(Ps, dextents<int, 2>{kr, BQ}, array<int, 2>{1, BKV});
-    auto tV = tensor(Vp + long(k0) * vsl, dextents<int, 2>{D, kr}, array<int, 2>{1, int(vsl)});
+    auto tV = tensor(Vt, dextents<int, 2>{D, kr}, array<int, 2>{1, int(vst)});
     pv.run(tP, tV, Oc);
     ++it;
   }
@@ -194,17 +222,38 @@ kernel void pool_##S(const device T* Q [[buffer(0)]], const device T* K [[buffer
 kernel void sattn_##S(device T* Q [[buffer(0)]], device T* K [[buffer(1)]], device T* V [[buffer(2)]], device T* O [[buffer(3)]], \
                       constant long* P [[buffer(4)]], const device uchar* mask [[buffer(5)]], const device float* kmean [[buffer(6)]], \
                       const device float* pm [[buffer(7)]], const device float* pl [[buffer(8)]], const device float* po [[buffer(9)]], \
-                      constant float& scale [[buffer(10)]], uint3 tgid [[threadgroup_position_in_grid]], \
+                      constant float& scale [[buffer(10)]], device T* KS [[buffer(11)]], device T* VS [[buffer(12)]], \
+                      const device float* lb [[buffer(13)]], uint3 tgid [[threadgroup_position_in_grid]], \
                       uint tid [[thread_index_in_threadgroup]]) { \
   threadgroup float Ss[BQ * BKV]; \
   threadgroup half Ps[BQ * BKV]; \
   threadgroup T Qs[BQ * D]; \
   threadgroup float rowbuf[BQ]; \
   threadgroup uint rescale[2]; \
-  sattn<T>(Q, K, V, O, P, mask, kmean, pm, pl, po, scale, tgid, tid, Ss, Ps, Qs, rowbuf, rescale); \
+  sattn<T>(Q, K, V, O, P, mask, kmean, pm, pl, po, scale, KS, VS, lb, tgid, tid, Ss, Ps, Qs, rowbuf, rescale); \
 }
 KERNELS(bf16, bfloat)
 KERNELS(f16, half)
+
+// Spark row order: per (b, h), row r of the regrouped sequence is row order[b, h, r] of the input.
+// R = {T, H, src strides (b, t, h), dst strides (b, t, h), scatter}; one simdgroup per row, 4 lanes x 32.
+template <typename T>
+inline void permute_rows(const device T* src, device T* dst, const device long* order, constant long* R,
+                         uint g, uint lane) {
+  const long Tn = R[0], H = R[1];
+  const long r = g % Tn, h = (g / Tn) % H, b = g / (Tn * H);
+  const long o = order[(b * H + h) * Tn + r];
+  const long rs = R[8] ? r : o, rd = R[8] ? o : r;
+  *(device vec<T, 4>*)(dst + b * R[5] + rd * R[6] + h * R[7] + lane * 4) =
+      *(const device vec<T, 4>*)(src + b * R[2] + rs * R[3] + h * R[4] + lane * 4);
+}
+#define PERMUTE(S, T) \
+kernel void permute_##S(const device T* src [[buffer(0)]], device T* dst [[buffer(1)]], const device long* order [[buffer(2)]], \
+                        constant long* R [[buffer(3)]], uint t [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
+  permute_rows<T>(src, dst, order, R, t / 32, lane); \
+}
+PERMUTE(bf16, bfloat)
+PERMUTE(f16, half)
 """
 
 _SUFFIX = {torch.bfloat16: "bf16", torch.float16: "f16"}
@@ -249,20 +298,158 @@ def _route(qc, kc, vc, T, n, tau, log2s, sink_blocks, sink_q, topk_ratio, tail):
     return exact.to(torch.uint8).contiguous(), kmean.contiguous(), pm.contiguous(), pl.contiguous(), po.contiguous()
 
 
-def _sol_attn_mps(q, k, v, tau, scale, sink_blocks, sink_q, topk_ratio, tail):
+def _sol_attn_mps(q, k, v, tau, scale, sink_blocks, sink_q, topk_ratio, tail, row_tail=False):
+    """row_tail: the pooled tail per query row rather than per query block (Spark-Attn's,
+    comfy_kitchen's kernel tail 2): each row scores every left-out block's centred mean key."""
     B, T, H, D = q.shape
     n = (T + BLOCK - 1) // BLOCK
     scale = D ** -0.5 if scale is None else scale
+    row_tail = bool(row_tail and tail)
     P = [T, H, n, q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
-         v.stride(0), v.stride(1), v.stride(2)]
+         v.stride(0), v.stride(1), v.stride(2), -(-n // BLOCK) if row_tail else 0]
     sfx = _SUFFIX[q.dtype]
     qc, kc, vc = (torch.empty(B * H, n, D, device=q.device) for _ in range(3))
     getattr(_lib, "pool_" + sfx)(q, k, v, qc, kc, vc, P, threads=(B * H * n * 32, 1, 1), group_size=(256, 1, 1))
-    mask, kmean, pm, pl, po = _route(qc, kc, vc, T, n, tau, scale * _LOG2E, sink_blocks, sink_q, topk_ratio, tail)
+    mask, kmean, pm, pl, po = _route(qc, kc, vc, T, n, tau, scale * _LOG2E, sink_blocks, sink_q, topk_ratio,
+                                     tail and not row_tail)
+    if row_tail:
+        lengths = torch.full((n,), float(BLOCK), device=q.device)
+        lengths[-1] = float(T - (n - 1) * BLOCK)
+        ks = (kc - kmean).to(q.dtype).contiguous()
+        vs = (vc / lengths.view(1, -1, 1)).to(q.dtype).contiguous()
+        lb = torch.log2(lengths).contiguous()
+    else:
+        ks = vs = torch.empty(4, device=q.device, dtype=q.dtype)
+        lb = torch.empty(4, device=q.device)
     out = torch.empty(B, T, H, D, device=q.device, dtype=q.dtype)
-    getattr(_lib, "sattn_" + sfx)(q, k, v, out, P, mask, kmean, pm, pl, po, float(scale),
+    getattr(_lib, "sattn_" + sfx)(q, k, v, out, P, mask, kmean, pm, pl, po, float(scale), ks, vs, lb,
                                   threads=(-(-T // 32) * H * 128, 1, B), group_size=(128, 1, 1))
     return out
+
+
+# Spark-Attn key grouping (arXiv 2611.24256), after comfy_kitchen's CUDA sol_key_order: rows from
+# `start` on are regrouped per head so each 64-row block holds similar keys. Features are the unit
+# keys under the queries' covariance, in the keys' top principal subspace; rows are halved
+# recursively along each node's principal direction. comfy_kitchen finishes the last levels in a
+# CUDA kernel; here the halving simply runs down to 64-row leaves, with power iteration for the
+# per-node directions so no level waits on the CPU.
+_GROUP_DIMS = 16
+_GROUP_DIRS = 3
+_GROUP_SAMPLES = 1024
+_BASIS_ROWS = 4096
+
+
+def _feature_basis(qs, ks, r):
+    """[BH, D, r]: Cholesky factor of the query sample's covariance times the top-r principal
+    directions of the key sample's unit features. qs, ks [BH, rows, D] fp32."""
+    d = qs.shape[-1]
+    qs = qs - qs.mean(1, keepdim=True)
+    m2 = torch.bmm(qs.transpose(1, 2), qs) / qs.shape[1]
+    ridge = (1e-3 * m2.diagonal(dim1=1, dim2=2).mean(-1)).clamp_min(1e-12)
+    m2 = m2 + ridge[:, None, None] * torch.eye(d, device=m2.device)
+    chol = torch.linalg.cholesky_ex(m2)[0]
+    xs = torch.bmm(ks, chol)
+    xs = xs / xs.norm(2.0, -1, keepdim=True).clamp_min(1e-12)
+    gram = torch.bmm(xs.transpose(1, 2), xs)
+    return torch.bmm(chol, _top_subspace(gram, r))
+
+
+def _top_subspace(gram, r, squarings=5, iters=3):
+    """[BH, d, d] PSD -> [BH, d, r] orthonormal basis of its top-r eigenspace. eigh of a 128x128
+    falls back to the CPU on MPS (~13 ms and a sync per call); subspace iteration on gram^32
+    stays on the GPU in ~1 ms and agrees with eigh's subspace to ~0.99."""
+    g = gram / gram.diagonal(dim1=1, dim2=2).sum(-1).clamp_min(1e-30)[:, None, None]
+    for _ in range(squarings):
+        g = torch.bmm(g, g)
+        g = g / g.diagonal(dim1=1, dim2=2).sum(-1).clamp_min(1e-30)[:, None, None]
+    d = gram.shape[-1]
+    basis = torch.eye(d, device=gram.device)[:, :r] + torch.linspace(0.0, 0.5, d, device=gram.device)[:, None]
+    basis = basis.expand(gram.shape[0], d, r)
+    for _ in range(iters):
+        basis = torch.linalg.qr(torch.bmm(g, basis))[0]
+    return basis
+
+
+def _split_directions(gram, nd):
+    """[N, r, r] PSD -> [N, r, nd] its top-nd principal directions, roughly largest first (QR
+    subspace iteration orders its columns by eigenvalue as it converges; an eigh to order them
+    exactly would sync the GPU on every pass)."""
+    return _top_subspace(gram, nd, squarings=3, iters=2)
+
+
+def _group_rows(feat):
+    """feat [BH, n, r] fp32 unit rows -> [BH, n] int64 row per position, every 64-run holding
+    similar rows. Positions are padded to 64 * 2^L; padding (zero features) sorts last in every
+    node, so the real rows stay a prefix and each split lands on a 64-row boundary. As in
+    comfy_kitchen, one pass estimates a node's top _GROUP_DIRS directions and the next levels
+    split on them in turn (the projections ride along as extra feature columns)."""
+    bh, n, r = feat.shape
+    dev = feat.device
+    nb = (n + BLOCK - 1) // BLOCK
+    levels = max(0, (nb - 1).bit_length())
+    total = BLOCK << levels
+    nd_max = min(_GROUP_DIRS, levels) if levels else 1
+    xg = torch.cat([feat, feat.new_zeros(bh, n, nd_max)], -1)
+    xg = torch.cat([xg, xg.new_zeros(bh, total - n, r + nd_max)], 1).view(-1, r + nd_max)
+    perm = torch.arange(total, device=dev).clamp_(max=n).repeat(bh)               # [bh * total]
+    pos = torch.arange(bh * total, device=dev)
+    level = 0
+    while level < levels:
+        nd = min(nd_max, levels - level)
+        w = total >> level
+        x3 = xg.view(-1, w, r + nd_max)[..., :r]
+        stride = max(1, w // _GROUP_SAMPLES)
+        xs = x3[:, ::stride]
+        cnt = (perm < n).view(-1, w)[:, ::stride].sum(1).clamp(min=1).float()[:, None, None]
+        mean = xs.sum(1)
+        gram = torch.bmm(xs.transpose(1, 2), xs) - mean[:, :, None] * mean[:, None, :] / cnt
+        xg.view(-1, w, r + nd_max)[..., r:r + nd] = torch.bmm(x3, _split_directions(gram, nd))
+        for j in range(nd):
+            wj = w >> j
+            score = xg[:, r + j].view(-1, wj).masked_fill((perm >= n).view(-1, wj), float("inf"))
+            flat = (score.argsort(1) + pos.view(-1, wj)[:, :1]).view(-1)
+            xg = xg.index_select(0, flat)
+            perm = perm.index_select(0, flat)
+        level += nd
+    return perm.view(bh, total)[:, :n]
+
+
+def _key_order(q, k, start):
+    """int64 [B, H, T] row order: rows below start in place, the rest grouped per head.
+    q, k [B, T, H, D] post-rope."""
+    B, T, H, D = q.shape
+    n, dev = T - start, q.device
+    order = torch.arange(T, device=dev).expand(B * H, T).contiguous()
+    if n <= BLOCK:
+        return order.view(B, H, T)
+    r = min(_GROUP_DIMS, D)
+    step = max(1, n // _BASIS_ROWS)
+    rows = lambda x, s: x[:, start::s].permute(0, 2, 1, 3).reshape(B * H, -1, D)   # noqa: E731
+    w = _feature_basis(rows(q, step).float(), rows(k, step).float(), r)
+    feat = torch.bmm(rows(k, 1), w.to(k.dtype)).float()
+    feat = feat / feat.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    order[:, start:] = _group_rows(feat) + start
+    return order.view(B, H, T)
+
+
+def _permute(src, order, scatter=False):
+    """[B, T, H, D] rows regrouped per head by order [B, H, T] (scatter: the inverse), into a
+    contiguous tensor. torch's gather/scatter with a [B, T, H, D] index is ~10x slower on MPS."""
+    B, T, H, D = src.shape
+    dst = torch.empty(B, T, H, D, device=src.device, dtype=src.dtype)
+    R = [T, H, *src.stride()[:3], *dst.stride()[:3], int(scatter)]
+    getattr(_lib, "permute_" + _SUFFIX[src.dtype])(src, dst, order, R, threads=(B * H * T * 32, 1, 1),
+                                                   group_size=(256, 1, 1))
+    return dst
+
+
+def _spark_attn_mps(q, k, v, tau, scale, sink_blocks, sink_q, topk_ratio, tail, key_order_from):
+    """Regroup each head's rows in key order, Sol-Attn with the per-row tail, put them back."""
+    order = _key_order(q, k, key_order_from).contiguous()
+    qg, kg, vg = (_permute(x, order) for x in (q, k, v))
+    og = _sol_attn_mps(qg, kg, vg, tau, scale, sink_blocks, sink_q, topk_ratio, tail, row_tail=True)
+    del qg, kg, vg
+    return _permute(og, order, scatter=True)
 
 
 def _eligible(q, k, v, key_bias, block_len, coarse_gate, q_offset=0):
@@ -275,12 +462,27 @@ def _eligible(q, k, v, key_bias, block_len, coarse_gate, q_offset=0):
             and key_bias is None and block_len is None and coarse_gate is None and q_offset == 0)
 
 
+def _key_order_ok(key_order_from, T, token_aug):
+    return (key_order_from is None
+            or (not token_aug and 0 <= key_order_from < T and key_order_from % BLOCK == 0))
+
+
 def sol_attn(q, k, v, tau=1.0, scale=None, sink_blocks=None, sink_q=None, key_bias=None, topk_ratio=0.0,
              tail=True, block_len=None, coarse_gate=None, token_aug=0, q_offset=0, **kwargs):
-    """comfy_kitchen.sol_attn on MPS (``token_aug`` is CUDA-only refinement; the reference ignores it too)."""
+    """comfy_kitchen.sol_attn on MPS (``token_aug`` is CUDA-only refinement; the reference ignores it too).
+    ``key_order_from`` (Spark-Attn) regroups rows by key similarity and takes the per-row tail."""
     from . import _caps
-    if not kwargs and _eligible(q, k, v, key_bias, block_len, coarse_gate, q_offset) and _caps.kernel_ready("sol_attn", _verify):
-        return _sol_attn_mps(q, k, v, tau, scale, sink_blocks, sink_q, topk_ratio, tail)
+    key_order_from = kwargs.pop("key_order_from", None)
+    if (not kwargs and _eligible(q, k, v, key_bias, block_len, coarse_gate, q_offset)
+            and _key_order_ok(key_order_from, q.shape[1], token_aug)
+            and _caps.kernel_ready("sol_attn", _verify)):
+        if key_order_from is None:
+            return _sol_attn_mps(q, k, v, tau, scale, sink_blocks, sink_q, topk_ratio, tail)
+        if _caps.kernel_ready("spark_attn", _verify_spark):
+            return _spark_attn_mps(q, k, v, tau, scale, sink_blocks, sink_q, topk_ratio, tail, int(key_order_from))
+        return _dense(q, k, v, scale)   # comfy_kitchen has no non-CUDA Spark; exact beats an error
+    if key_order_from is not None:
+        kwargs["key_order_from"] = key_order_from
     return _orig["sol_attn"](q, k, v, tau=tau, scale=scale, sink_blocks=sink_blocks, sink_q=sink_q,
                              key_bias=key_bias, topk_ratio=topk_ratio, tail=tail, block_len=block_len,
                              coarse_gate=coarse_gate, token_aug=token_aug, q_offset=q_offset, **kwargs)
@@ -307,6 +509,40 @@ def _verify():
         errs.append(((got - ref).norm() / ref.norm()).item())
     if not max(errs) < 0.01:
         print(f"{TAG} self-check mismatch (rel errs {[f'{e:.3g}' for e in errs]}); sparse attention stays dense.")
+        return False
+    return True
+
+
+def _dense(q, k, v, scale):
+    o = torch.nn.functional.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                                                         scale=scale)
+    return o.transpose(1, 2).contiguous()
+
+
+def _verify_spark():
+    """Spark self-check: the order is a per-head permutation that keeps the prefix, and with keys
+    and values constant inside each block the per-row tail is lossless, so 10% top-k matches dense
+    (comfy_kitchen's test_order_tail_is_per_row)."""
+    try:
+        g = torch.Generator().manual_seed(21)
+        q = torch.randn(1, 64 * 20 + 9, 2, 128, generator=g).to(torch.bfloat16).to("mps")
+        order = _key_order(q, q, 64).cpu()
+        T = q.shape[1]
+        ok_order = (torch.equal(order.sort(-1).values, torch.arange(T).expand(1, 2, T))
+                    and torch.equal(order[..., :64], torch.arange(64).expand(1, 2, 64)))
+        blocks, h = 40, 2
+        t = 64 * blocks
+        k, v = (torch.randn(1, blocks, 1, h, 128, generator=g).expand(1, blocks, 64, h, 128).reshape(1, t, h, 128)
+                .to(torch.bfloat16).to("mps") for _ in range(2))
+        q = torch.randn(1, t, h, 128, generator=g).to(torch.bfloat16).to("mps")
+        ref = _dense(q.float(), k.float(), v.float(), None)
+        got = _spark_attn_mps(q, k, v, 1.0, None, None, None, 0.1, True, 0).float()
+        err = ((got - ref).norm() / ref.norm()).item()
+    except Exception as e:
+        print(f"{TAG} Spark-Attn failed its self-check ({e!r}); Spark calls run dense.")
+        return False
+    if not (ok_order and err < 0.05):
+        print(f"{TAG} Spark-Attn self-check mismatch (order ok {ok_order}, rel err {err:.3g}); Spark calls run dense.")
         return False
     return True
 
@@ -358,4 +594,4 @@ def install():
     from ._common import on_first_model_load
     on_first_model_load(_patch_node)
     _installed = True
-    print(f"{TAG} Model Sparse Attention (Sol-Attn) runs on MPS shaders (self-check on first use).")
+    print(f"{TAG} Model Sparse Attention (Sol-Attn, Spark-Attn) runs on MPS shaders (self-check on first use).")

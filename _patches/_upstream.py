@@ -33,6 +33,7 @@ KNOWN = {
     "comfy.ldm.krea2.model:SwiGLU.forward": {'1ede4eb191925113'},
     "comfy.ldm.krea2.model:Attention.forward": {'4037e7f9193b3948'},
     "comfy.ldm.krea2.model:SingleStreamBlock.forward": {'0cb68cd9418e5a42'},
+    "comfy.ldm.krea2.model:SingleStreamDiT._forward": {'580d2d15a9e22d1b'},  # 0.49
     "comfy.ldm.krea2.model:LastLayer.forward": {'d81c3d92a429271a'},
     "comfy.ldm.minimax.model:_mod_scale_shift": {'063a0643a921f841'},
     "comfy.ldm.minimax.model:_mod_gate": {'6764ea5d6f2ac2aa'},
@@ -51,9 +52,12 @@ KNOWN = {
     "comfy.ldm.lightricks.vae.na_diffusion_decoder:SwiGLU.forward": {'8fbe0b2f59b37689'},
     "comfy.ldm.lightricks.vae.na_diffusion_decoder:DiffusionNABlock.forward": {'0dbcb3efaeb73767', 'a585b28873d94c39'},
     "comfy.ldm.wan.vae:RMS_norm.forward": {'40ae6661d891ae67'},
+    "comfy.ldm.modules.diffusionmodules.model:slice_attention": {'7d17afd37dfc420e'},  # 0.49
     "comfy.text_encoders.llama:TransformerBlock.forward": {'6fcc8b75b6a54c00'},  # 0.48
     "comfy.text_encoders.llama:Attention.forward": {'68c849d4e39cccb1'},  # 0.48
     "comfy.text_encoders.llama:MLP.forward": {'a0a4b42a18303292'},  # 0.48
+    "comfy.text_encoders.llama:BaseGenerate.logits": {'2ca767bd65c6fe49'},  # 0.49
+    "comfy.text_encoders.llama:BaseQwen3.logits": {'9276de558e9c427b'},  # 0.49
 }
 
 _checked = {}

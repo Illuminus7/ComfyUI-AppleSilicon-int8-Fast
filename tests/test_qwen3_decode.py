@@ -196,3 +196,98 @@ def test_qwen3_decode_fallback_guards(Q, monkeypatch):
     # Merged QKV
     blk_mqkv = _toy_block(D=512, H=4, Hkv=2, F=768, merged_qkv=True)
     assert Q._decode_params(blk_mqkv, x, None, freqs, opt_attn, (k, v, 3)) is None
+
+
+# ---- per-token logits straight from INT8 weights (BaseQwen3.logits / BaseGenerate.logits) ----
+
+def _exact_logits(x, w8, ws, rot):
+    """The checkpoint's own math: (optionally ConvRot-rotated) activation times int8 * scale, in fp64."""
+    from comfy_kitchen.tensor.int8_utils import _build_hadamard, _rotate_activation
+    xf = x.float()
+    if rot:
+        xf = _rotate_activation(xf, _build_hadamard(256, dtype=torch.float32).to(x.device), 256)
+    return xf.cpu().double() @ (w8.cpu().double() * ws.cpu().double().reshape(-1, 1)).t()
+
+
+@requires_mps
+@pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("rot", [True, False])
+@pytest.mark.parametrize("per_row", [True, False])
+def test_logits_gemv_is_the_exact_int8_product(Q, dt, rot, per_row):
+    """N not a multiple of 16 covers the last simdgroup's partial rows."""
+    assert Q._logits_ready()
+    g = torch.Generator().manual_seed(int(rot) * 2 + int(per_row))
+    N, K = 1037, 768
+    x = (torch.randn(3, K, generator=g) * 0.5).to(dt).to("mps")
+    w8 = torch.randint(-127, 128, (N, K), generator=g, dtype=torch.int8).to("mps")
+    ws = (torch.rand(N if per_row else 1, generator=g) * 0.02 + 0.005).to("mps")
+    got = Q._dispatch_w8a32_logits(x, w8, ws.reshape(-1, 1) if per_row else ws, rot)
+    ref = _exact_logits(x, w8, ws, rot)
+    assert got.shape == (3, 1, N) and got.dtype == dt
+    # only the final rounding to the output dtype separates them
+    assert torch.equal(got.reshape(3, N).cpu(), ref.to(dt)) or _err(got.reshape(3, N), ref.float()) < 1e-3
+
+
+def _vocab_module(n=1037, k=512, **attrs):
+    from comfy_kitchen.tensor import QuantizedTensor
+    m = SimpleNamespace(weight=QuantizedTensor.from_float((torch.randn(n, k) * 0.05).to(torch.bfloat16),
+                                                          "TensorWiseINT8Layout").to("mps"),
+                        weight_function=[], bias_function=[], _full_precision_mm_config=False)
+    for a, v in attrs.items():
+        setattr(m, a, v)
+    return m
+
+
+@requires_mps
+def test_int8_logits_use_the_last_token_and_match_stock(Q):
+    """Same [B, 1, vocab] as stock's F.linear(x[:, -1:], dequantized table), from the int8 weights."""
+    assert Q._logits_ready()
+    m = _vocab_module()
+    x = torch.randn(2, 5, 512, device="mps", dtype=torch.bfloat16)
+    got = Q._try_int8_logits(m, x)
+    stock = torch.nn.functional.linear(x[:, -1:], m.weight.dequantize().to(x.dtype))
+    assert got is not None and got.shape == stock.shape == (2, 1, 1037)
+    assert _err(got, stock) < 1e-2                     # stock rounds the dequantized table to bf16 first
+
+
+@requires_mps
+def test_int8_logits_decline_what_they_cannot_read(Q):
+    x = torch.randn(1, 3, 512, device="mps", dtype=torch.bfloat16)
+    plain = SimpleNamespace(weight=torch.randn(64, 512, device="mps", dtype=torch.bfloat16), weight_function=[])
+    assert Q._try_int8_logits(plain, x) is None                                       # not int8
+    assert Q._try_int8_logits(_vocab_module(weight_function=[lambda w: w]), x) is None  # LoRA / hooks patch the weight
+    assert Q._try_int8_logits(_vocab_module(_full_precision_mm_config=True), x) is None
+    assert Q._try_int8_logits(_vocab_module(), x.cpu()) is None                         # not on MPS
+    assert Q._try_int8_logits(_vocab_module(), torch.randn(17, 1, 512, device="mps", dtype=torch.bfloat16)) is None
+    assert Q._try_int8_logits(_vocab_module(k=320), torch.randn(1, 1, 320, device="mps", dtype=torch.bfloat16)) is None
+    assert Q._try_int8_logits(_vocab_module(), x.float()) is None                       # fp32 activations
+
+
+def test_logits_routing(Q, monkeypatch):
+    """BaseQwen3: only a tied table (no lm_head) takes the kernel. BaseGenerate: lm_head when present."""
+    seen = []
+    monkeypatch.setattr(Q, "_try_int8_logits", lambda mod, x: seen.append(mod) or "kernel")
+    monkeypatch.setitem(Q._orig, "qwen3_logits", lambda self, x: "stock-qwen3")
+    monkeypatch.setitem(Q._orig, "gen_logits", lambda self, x: "stock-gen")
+    emb, head = object(), object()
+    tied = SimpleNamespace(model=SimpleNamespace(config=SimpleNamespace(lm_head=False), embed_tokens=emb))
+    untied = SimpleNamespace(model=SimpleNamespace(config=SimpleNamespace(lm_head=True), embed_tokens=emb, lm_head=head))
+    assert Q._qwen3_logits(tied, None) == "kernel" and seen[-1] is emb
+    n = len(seen)
+    assert Q._qwen3_logits(untied, None) == "stock-qwen3" and len(seen) == n
+    assert Q._gen_logits(untied, None) == "kernel" and seen[-1] is head
+    assert Q._gen_logits(SimpleNamespace(model=SimpleNamespace(embed_tokens=emb)), None) == "kernel" and seen[-1] is emb
+    monkeypatch.setattr(Q, "_try_int8_logits", lambda mod, x: None)
+    assert Q._qwen3_logits(tied, None) == "stock-qwen3" and Q._gen_logits(untied, None) == "stock-gen"
+
+
+def test_logits_switch_off_keeps_stock(Q, monkeypatch):
+    import comfy.text_encoders.llama as lm
+    monkeypatch.setenv("ASFP8_INT8_LOGITS", "off")
+    for name in ("BaseQwen3", "BaseGenerate"):
+        monkeypatch.setattr(getattr(lm, name), "logits", getattr(lm, name).logits)
+    monkeypatch.setattr(lm.TransformerBlock, "forward", lm.TransformerBlock.forward)
+    monkeypatch.setattr(Q, "_installed", False)
+    stock = (lm.BaseQwen3.logits, lm.BaseGenerate.logits)
+    Q.install()
+    assert (lm.BaseQwen3.logits, lm.BaseGenerate.logits) == stock

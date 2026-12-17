@@ -23,6 +23,13 @@ Metal kernels using a ~88 KB reusable scratch workspace and 16-byte uint4 GEMV l
 
 Prefill (seq_len > 1), masked/batched calls, BF16/FP8/LoRA-bypass layers, FixedKV, sliding
 window, non-SwiGLU MLPs, and training fall straight through to stock TransformerBlock.
+
+The per-token logits (BaseQwen3.logits / BaseGenerate.logits) of an INT8 TensorWise vocabulary
+projection, such as Qwen3-VL-4B's tied embedding table, read the INT8 weights directly in one
+GEMV instead of dequantizing the whole [vocab, D] table to BF16 every token (about 2x faster
+generation for Qwen3-VL-4B when MLX is off). Products are exact INT8 x FP32 summed in FP32, so
+logits differ slightly from stock (closer to the checkpoint's own math); ASFP8_INT8_LOGITS=off
+keeps stock logits.
 DEFAULT ON where compile_shader works; ASFP8_QWEN3_DECODE=off disables.
 """
 
@@ -32,6 +39,7 @@ import torch
 
 from .int8_linear_kernel_mps import (
     ROWQ_MSL,
+    _get_qtensor_cls,
     direct_int8_target,
     fused_failed,
     fused_ok,
@@ -42,6 +50,7 @@ TAG = "[AppleSilicon-int8-Fast/qwen3_decode]"
 _installed = False
 _orig = {}
 _libs = {}
+_logits_lib = None
 _ws = {}
 
 _SUFFIX = {torch.bfloat16: "bf16", torch.float16: "f16"}
@@ -867,6 +876,206 @@ def _block_forward(self, x, attention_mask=None, freqs_cis=None, optimized_atten
                           optimized_attention=optimized_attention, past_key_value=past_key_value)
 
 
+_MSL_LOGITS = r"""
+#include <metal_stdlib>
+using namespace metal;
+""" + ROWQ_MSL + r"""
+// Rotate [M, K] input (K % 256 == 0) into FP32 with optional ConvRot H256 (no activation quantization).
+template <typename T, bool ROT>
+inline void rot_f32_impl(const device T* x, device float* out, uint K, uint2 tgid, uint lane) {
+  const ulong off = ulong(tgid.y) * K + ulong(tgid.x) * 256;
+  float v[8];
+  load_group_unscaled<T, ROT>(x + off, lane, v);
+  const float hs = ROT ? 0.0625f : 1.0f;
+  device float4* ov = (device float4*)(out + off + lane * 8);
+  ov[0] = float4(v[0], v[1], v[2], v[3]) * hs;
+  ov[1] = float4(v[4], v[5], v[6], v[7]) * hs;
+}
+
+#define ROTF(S, T, RS, ROT) \
+kernel void rot_f32_##S##_##RS(const device T* x [[buffer(0)]], device float* out [[buffer(1)]], \
+                               constant uint& K [[buffer(2)]], \
+                               uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
+  rot_f32_impl<T, ROT>(x, out, K, tgid, lane); \
+}
+ROTF(bf16, bfloat, r, true)
+ROTF(bf16, bfloat, n, false)
+ROTF(f16, half, r, true)
+ROTF(f16, half, n, false)
+
+// W8A32 GEMV for INT8 tied embed_tokens / lm_head logits: avoids materializing the full
+// BF16/FP16 [vocab, D] table every token (e.g. 778 MB for Qwen3-VL-4B) and avoids quantizing the
+// final hidden state. Exact INT8 x FP32 products summed in FP32: not bit-identical to stock (which
+// rounds the dequantized table to BF16 first) but closer to the checkpoint's own math. 1 simdgroup computes 4 output rows using 16-byte coalesced uint4 weight loads.
+#define FMA16(ACC, BV) \
+  ACC = fma(x0, float4(as_type<char4>((BV).x)), ACC); \
+  ACC = fma(x1, float4(as_type<char4>((BV).y)), ACC); \
+  ACC = fma(x2, float4(as_type<char4>((BV).z)), ACC); \
+  ACC = fma(x3, float4(as_type<char4>((BV).w)), ACC);
+
+template <typename OutT, bool PER_N>
+inline void w8a32_gemv_impl(const device float* __restrict A, const device int8_t* __restrict B,
+                            device OutT* __restrict D, const device float* __restrict w_scale,
+                            uint N, uint K, uint2 tgid, uint sg, uint lane) {
+  const uint n0 = (tgid.x * 4 + sg) * 4;
+  if (n0 >= N) return;
+  const uint m = tgid.y;
+  const uint nr = min(4u, N - n0);
+  const device float4* Ap = (const device float4*)(A + ulong(m) * K);
+  const device uint4* B0 = (const device uint4*)(B + ulong(n0 + 0) * K);
+  const device uint4* B1 = (const device uint4*)(B + ulong(min(n0 + 1, N - 1)) * K);
+  const device uint4* B2 = (const device uint4*)(B + ulong(min(n0 + 2, N - 1)) * K);
+  const device uint4* B3 = (const device uint4*)(B + ulong(min(n0 + 3, N - 1)) * K);
+  float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  const uint k16 = K >> 4;
+  for (uint k = lane; k < k16; k += 32) {
+    const float4 x0 = Ap[k * 4 + 0], x1 = Ap[k * 4 + 1], x2 = Ap[k * 4 + 2], x3 = Ap[k * 4 + 3];
+    const uint4 b0 = B0[k], b1 = B1[k], b2 = B2[k], b3 = B3[k];
+    FMA16(a0, b0) FMA16(a1, b1) FMA16(a2, b2) FMA16(a3, b3)
+  }
+  const float s0 = simd_sum(a0.x + a0.y + a0.z + a0.w);
+  const float s1 = simd_sum(a1.x + a1.y + a1.z + a1.w);
+  const float s2 = simd_sum(a2.x + a2.y + a2.z + a2.w);
+  const float s3 = simd_sum(a3.x + a3.y + a3.z + a3.w);
+  if (lane == 0) {
+    const float ws0 = PER_N ? 0.0f : w_scale[0];
+    const float sums[4] = {s0, s1, s2, s3};
+    device OutT* Dm = D + ulong(m) * N + n0;
+    for (uint j = 0; j < nr; ++j) {
+      Dm[j] = OutT(sums[j] * (PER_N ? w_scale[n0 + j] : ws0));
+    }
+  }
+}
+
+#define W8A32(S, T) \
+kernel void w8a32_gemv_##S##_n(const device float* A [[buffer(0)]], const device int8_t* B [[buffer(1)]], \
+                               device T* D [[buffer(2)]], const device float* ws [[buffer(3)]], \
+                               constant uint& N [[buffer(4)]], constant uint& K [[buffer(5)]], \
+                               uint2 tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+                               uint lane [[thread_index_in_simdgroup]]) { \
+  w8a32_gemv_impl<T, true>(A, B, D, ws, N, K, tgid, sg, lane); \
+} \
+kernel void w8a32_gemv_##S##_t(const device float* A [[buffer(0)]], const device int8_t* B [[buffer(1)]], \
+                               device T* D [[buffer(2)]], const device float* ws [[buffer(3)]], \
+                               constant uint& N [[buffer(4)]], constant uint& K [[buffer(5)]], \
+                               uint2 tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+                               uint lane [[thread_index_in_simdgroup]]) { \
+  w8a32_gemv_impl<T, false>(A, B, D, ws, N, K, tgid, sg, lane); \
+}
+W8A32(bf16, bfloat)
+W8A32(f16, half)
+"""
+
+
+def _dispatch_w8a32_logits(inp2d, qdata, wscale, convrot):
+    M, K = inp2d.shape
+    N = qdata.shape[0]
+    dt = inp2d.dtype
+    sfx = _SUFFIX[dt]
+    xr = torch.empty(M, K, device=inp2d.device, dtype=torch.float32)
+    getattr(_logits_lib, f"rot_f32_{sfx}_{'r' if convrot else 'n'}")(
+        inp2d, xr, K, threads=((K // 256) * 32, M, 1), group_size=(32, 1, 1))
+    ws = wscale.reshape(-1)
+    if ws.dtype != torch.float32:
+        ws = ws.float()
+    if not ws.is_contiguous():
+        ws = ws.contiguous()
+    out = torch.empty(M, 1, N, device=inp2d.device, dtype=dt)
+    ntg = -(-(-(-N // 4)) // 4)
+    getattr(_logits_lib, f"w8a32_gemv_{sfx}_{'n' if ws.numel() > 1 else 't'}")(
+        xr, qdata, out, ws, N, K, threads=(ntg * 128, M, 1), group_size=(128, 1, 1))
+    return out
+
+
+def _verify_logits():
+    global _logits_lib
+    try:
+        _logits_lib = torch.mps.compile_shader(_MSL_LOGITS)
+    except Exception as e:
+        print(f"{TAG} W8A32 logits shader did not compile; using stock logits: {e!r}")
+        return False
+    from comfy_kitchen.tensor.int8_utils import _build_hadamard, _rotate_activation
+    g = torch.Generator().manual_seed(23)
+    H = _build_hadamard(256, dtype=torch.float32).to("mps")
+    for dt, tol in ((torch.bfloat16, 1e-4), (torch.float16, 1e-4)):
+        x = (torch.randn(2, 512, generator=g) * 0.5).to(dt).to("mps")
+        w = torch.randint(-127, 128, (259, 512), generator=g, dtype=torch.int8).to("mps")
+        for rot in (True, False):
+            xr = _rotate_activation(x.float(), H, 256) if rot else x.float()
+            for per_n in (True, False):
+                ws = ((torch.rand(259, 1, generator=g) if per_n else torch.rand(1, generator=g)) * 0.02 + 0.005).to("mps")
+                ref = (xr @ (w.float() * ws).t()).to(dt).unsqueeze(1)
+                got = _dispatch_w8a32_logits(x, w, ws, rot)
+                if not torch.equal(got, ref):
+                    rel = ((got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-12)).item()
+                    if rel > tol:
+                        print(f"{TAG} W8A32 logits self-check mismatch (dt={dt}, rot={rot}, per_n={per_n}, rel={rel:.3g}).")
+                        return False
+    return True
+
+
+def _logits_ready():
+    from . import _caps
+    r = _caps._kernel_ready.get("qwen3_logits_w8a32")
+    if r is not None:
+        return r
+    return _caps.kernel_ready("qwen3_logits_w8a32", _verify_logits)
+
+
+def _try_int8_logits(module, x):
+    if (x.dim() != 3 or x.shape[0] == 0 or x.shape[0] > 16 or x.shape[1] == 0
+            or x.device.type != "mps" or x.dtype not in _SUFFIX or x.shape[-1] % 256):
+        return None
+    w = getattr(module, "weight", None)
+    if getattr(w, "_layout_cls", None) != "TensorWiseINT8Layout":
+        return None
+    QuantizedTensor = _get_qtensor_cls()
+    if isinstance(x, QuantizedTensor) or not isinstance(w, QuantizedTensor) or w.device.type != "mps":
+        return None
+    if getattr(module, "_full_precision_mm_config", False) or getattr(module, "weight_function", None):
+        return None
+    qdata = w._qdata
+    if (qdata.dim() != 2 or qdata.dtype != torch.int8 or qdata.device.type != "mps"
+            or not qdata.is_contiguous() or qdata.shape[1] != x.shape[-1]):
+        return None
+    params = w._params
+    if getattr(params, "transposed", False) or getattr(params, "tiled", False):
+        return None
+    wscale = getattr(params, "scale", None)
+    if wscale is None or wscale.device.type != "mps" or wscale.numel() not in (1, qdata.shape[0]):
+        return None
+    convrot = bool(getattr(params, "convrot", False))
+    if convrot and getattr(params, "convrot_groupsize", 256) != 256:
+        return None
+    import comfy.model_management as mm
+    if mm.in_training or not _logits_ready():
+        return None
+    inp2d = x[:, -1, :].contiguous()
+    try:
+        return _dispatch_w8a32_logits(inp2d, qdata, wscale, convrot)
+    except Exception as e:
+        from . import _caps
+        print(f"{TAG} W8A32 logits failed ({e!r}); using stock logits for the rest of this session.")
+        _caps.mark_kernel_failed("qwen3_logits_w8a32")
+        return None
+
+
+def _qwen3_logits(self, x):
+    if not self.model.config.lm_head:
+        out = _try_int8_logits(self.model.embed_tokens, x)
+        if out is not None:
+            return out
+    return _orig["qwen3_logits"](self, x)
+
+
+def _gen_logits(self, x):
+    mod = self.model.lm_head if hasattr(self.model, "lm_head") else self.model.embed_tokens
+    out = _try_int8_logits(mod, x)
+    if out is not None:
+        return out
+    return _orig["gen_logits"](self, x)
+
+
 def install():
     global _installed
     if _installed or sys.platform != "darwin":
@@ -882,11 +1091,22 @@ def install():
     _orig["block"] = lm.TransformerBlock.forward
     _orig["attn"] = lm.Attention.forward
     _orig["mlp"] = lm.MLP.forward
-    if not (_upstream.allow("comfy.text_encoders.llama:TransformerBlock.forward", _orig["block"], TAG)
+    if (_upstream.allow("comfy.text_encoders.llama:TransformerBlock.forward", _orig["block"], TAG)
             and _upstream.allow("comfy.text_encoders.llama:Attention.forward", _orig["attn"], TAG)
             and _upstream.allow("comfy.text_encoders.llama:MLP.forward", _orig["mlp"], TAG)):
-        return
-    lm.TransformerBlock.forward = _block_forward
+        lm.TransformerBlock.forward = _block_forward
+    logits_hooked = False
+    from . import _env
+    logits_on = _env.get("ASFP8_INT8_LOGITS", "").strip().lower() not in ("0", "off", "false", "no")
+    if logits_on and hasattr(lm, "BaseQwen3") and _upstream.allow("comfy.text_encoders.llama:BaseQwen3.logits", lm.BaseQwen3.logits, TAG):
+        _orig["qwen3_logits"] = lm.BaseQwen3.logits
+        lm.BaseQwen3.logits = _qwen3_logits
+        logits_hooked = True
+    if logits_on and hasattr(lm, "BaseGenerate") and _upstream.allow("comfy.text_encoders.llama:BaseGenerate.logits", lm.BaseGenerate.logits, TAG):
+        _orig["gen_logits"] = lm.BaseGenerate.logits
+        lm.BaseGenerate.logits = _gen_logits
+        logits_hooked = True
     _installed = True
+    extra = ", INT8 logits GEMV without a BF16 weight copy" if logits_hooked else ""
     print(f"{TAG} Qwen3/Llama M=1 INT8 decode fused on MPS (merged QKV/Gate+Up+SwiGLU GEMVs, "
-          f"QK-norm+RoPE+KV write, GQA decode attn; self-check on first use).")
+          f"QK-norm+RoPE+KV write, GQA decode attn{extra}; self-check on first use).")

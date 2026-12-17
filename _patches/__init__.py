@@ -44,6 +44,7 @@ __all__ = [
     "stochastic_round_fp8",
     "te_device_mps",
     "tensor_to_fp8",
+    "vae_slice_attn_mps",
     "wan_blockswap_mps",
     "wan_vae_norm_mps",
 ]

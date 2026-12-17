@@ -20,6 +20,7 @@ _lib = None
 _libs = {}
 _libs_small = {}
 _libs_act = {}
+_libs_paired = {}
 _QuantizedTensor = None
 
 
@@ -851,6 +852,256 @@ def _get_act_lib(dtype):
         lib = torch.mps.compile_shader(f"{_MSL_ACT_BODY}\nACT_T({s}, {t})\n")
         _libs_act[dtype] = lib
     return lib
+
+
+# Interleaved paired gate/up INT8 GEMM + fused SwiGLU epilogue (zero weight repacking).
+# Each threadgroup covers 64x64 with 4 independent execution_simdgroup (32x32) ops in a 2x2 grid,
+# stepping K in BK=32 chunks so each 32x32 A tile (1 KB) stays resident across both W_gate and W_up.
+# Accumulators are exact int32; gate and up are rounded to OutT before silu(g)*u so output is
+# bit-identical to two i8mm calls followed by silu(g)*u, while halving the intermediate [M, N] buffer.
+_MSL_PAIRED_BODY = r"""
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+template <typename OutT, bool PER_N, bool BIAS>
+inline void i8mm_pswiglu_impl(
+    device int8_t* A, device int8_t* Bg, device int8_t* Bu, device OutT* D,
+    const device float* __restrict as_p, const device float* __restrict wsg,
+    const device float* __restrict wsu, const device OutT* __restrict bg_p,
+    const device OutT* __restrict bu_p, uint M_, uint N_, uint K_,
+    uint3 tgid, uint sg) {
+  constexpr int BM = 64, BN = 64, BK = 32, GM = 64;
+  const int M = M_, N = N_, K = K_;
+  const int tiles_m = M / BM, tiles_n = N / BN;
+  const int per = GM * tiles_n, first = int(tgid.x) / per * GM, t = int(tgid.x) % per, gsz = min(GM, tiles_m - first);
+  const int n0 = (t / gsz) * BN + int(sg & 1) * 32;
+  const int m0 = (first + t % gsz) * BM + int(sg >> 1) * 32;
+
+  constexpr auto d0 = matmul2d_descriptor(32, 32, BK, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto da = matmul2d_descriptor(32, 32, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d0, execution_simdgroup> op0;
+  matmul2d<da, execution_simdgroup> opa;
+  device int8_t* pA = A + ulong(m0) * K;
+  device int8_t* pBg = Bg + ulong(n0) * K;
+  device int8_t* pBu = Bu + ulong(n0) * K;
+  auto a0 = tensor(pA, dextents<int, 2>{BK, 32}, array<int, 2>{1, K});
+  auto bg0 = tensor(pBg, dextents<int, 2>{BK, 32}, array<int, 2>{1, K});
+  auto bu0 = tensor(pBu, dextents<int, 2>{BK, 32}, array<int, 2>{1, K});
+  auto cg = op0.template get_destination_cooperative_tensor<decltype(a0), decltype(bg0), int>();
+  auto cu = op0.template get_destination_cooperative_tensor<decltype(a0), decltype(bu0), int>();
+  op0.run(a0, bg0, cg);
+  op0.run(a0, bu0, cu);
+  for (int k = BK; k < K; k += BK) {
+    auto ak = tensor(pA + k, dextents<int, 2>{BK, 32}, array<int, 2>{1, K});
+    auto bgk = tensor(pBg + k, dextents<int, 2>{BK, 32}, array<int, 2>{1, K});
+    auto buk = tensor(pBu + k, dextents<int, 2>{BK, 32}, array<int, 2>{1, K});
+    opa.run(ak, bgk, cg);
+    opa.run(ak, buk, cu);
+  }
+  device OutT* __restrict Dp = D + ulong(m0) * N + n0;
+  const float wsg0 = PER_N ? 0.0f : wsg[0];
+  const float wsu0 = PER_N ? 0.0f : wsu[0];
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < cg.get_capacity(); ++i) {
+    if (cg.is_valid_element(i)) {
+      auto idx = cg.get_multidimensional_index(i);
+      const float asv = as_p[m0 + idx[1]];
+      float gv = float(cg[i]) * asv * (PER_N ? wsg[n0 + idx[0]] : wsg0);
+      float uv = float(cu[i]) * asv * (PER_N ? wsu[n0 + idx[0]] : wsu0);
+      if (BIAS) { gv += float(bg_p[n0 + idx[0]]); uv += float(bu_p[n0 + idx[0]]); }
+      const float g = float(OutT(gv)), u = float(OutT(uv));
+      Dp[ulong(idx[1]) * N + idx[0]] = OutT((g / (1.0f + exp(-g))) * u);
+    }
+  }
+}
+
+template <typename OutT, bool PER_N, bool BIAS>
+inline void i8mm_pswiglue_impl(
+    device int8_t* A, device int8_t* Bg, device int8_t* Bu, device OutT* D,
+    const device float* __restrict as_p, const device float* __restrict wsg,
+    const device float* __restrict wsu, const device OutT* __restrict bg_p,
+    const device OutT* __restrict bu_p, uint M_, uint N_, uint K_,
+    uint3 tgid, uint sg) {
+  constexpr int BM = 64, BN = 64, BK = 32;
+  const int M = M_, N = N_, K = K_;
+  const int band = M % BM ? (N + BN - 1) / BN : 0, e = int(tgid.x);
+  const int m0_base = e < band ? M / BM * BM : (e - band) * BM;
+  const int n0_base = e < band ? e * BN : N / BN * BN;
+  const int m0 = m0_base + int(sg >> 1) * 32;
+  const int n0 = n0_base + int(sg & 1) * 32;
+  if (m0 >= M || n0 >= N) return;
+  const int mr = min(32, M - m0), nr = min(32, N - n0);
+
+  constexpr auto d0 = matmul2d_descriptor(32, 32, BK, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto da = matmul2d_descriptor(32, 32, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d0, execution_simdgroup> op0;
+  matmul2d<da, execution_simdgroup> opa;
+  device int8_t* pA = A + ulong(m0) * K;
+  device int8_t* pBg = Bg + ulong(n0) * K;
+  device int8_t* pBu = Bu + ulong(n0) * K;
+  auto a0 = tensor(pA, dextents<int, 2>{BK, mr}, array<int, 2>{1, K});
+  auto bg0 = tensor(pBg, dextents<int, 2>{BK, nr}, array<int, 2>{1, K});
+  auto bu0 = tensor(pBu, dextents<int, 2>{BK, nr}, array<int, 2>{1, K});
+  using AT = __tensor_ops_detail::__remove_addrspace_t<decltype(a0)>;
+  using BT = __tensor_ops_detail::__remove_addrspace_t<decltype(bg0)>;
+  auto cg = op0.template get_destination_cooperative_tensor<AT, BT, int>();
+  auto cu = op0.template get_destination_cooperative_tensor<AT, BT, int>();
+  op0.run(a0, bg0, cg);
+  op0.run(a0, bu0, cu);
+  for (int k = BK; k < K; k += BK) {
+    auto ak = tensor(pA + k, dextents<int, 2>{BK, mr}, array<int, 2>{1, K});
+    auto bgk = tensor(pBg + k, dextents<int, 2>{BK, nr}, array<int, 2>{1, K});
+    auto buk = tensor(pBu + k, dextents<int, 2>{BK, nr}, array<int, 2>{1, K});
+    opa.run(ak, bgk, cg);
+    opa.run(ak, buk, cu);
+  }
+  device OutT* __restrict Dp = D + ulong(m0) * N + n0;
+  const float wsg0 = PER_N ? 0.0f : wsg[0];
+  const float wsu0 = PER_N ? 0.0f : wsu[0];
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < cg.get_capacity(); ++i) {
+    if (cg.is_valid_element(i)) {
+      auto idx = cg.get_multidimensional_index(i);
+      if (int(idx[1]) < mr && int(idx[0]) < nr) {
+        const float asv = as_p[m0 + idx[1]];
+        float gv = float(cg[i]) * asv * (PER_N ? wsg[n0 + idx[0]] : wsg0);
+        float uv = float(cu[i]) * asv * (PER_N ? wsu[n0 + idx[0]] : wsu0);
+        if (BIAS) { gv += float(bg_p[n0 + idx[0]]); uv += float(bu_p[n0 + idx[0]]); }
+        const float g = float(OutT(gv)), u = float(OutT(uv));
+        Dp[ulong(idx[1]) * N + idx[0]] = OutT((g / (1.0f + exp(-g))) * u);
+      }
+    }
+  }
+}
+
+#define I8PSW_ONE(NAME, T, PER_N, BIAS) \
+kernel void i8mm_pswiglu_##NAME( \
+    device int8_t* A [[buffer(0)]], device int8_t* Bg [[buffer(1)]], device int8_t* Bu [[buffer(2)]], \
+    device T* D [[buffer(3)]], const device float* as_p [[buffer(4)]], \
+    const device float* wsg [[buffer(5)]], const device float* wsu [[buffer(6)]], \
+    const device T* bg_p [[buffer(7)]], const device T* bu_p [[buffer(8)]], \
+    constant uint& M [[buffer(9)]], constant uint& N [[buffer(10)]], constant uint& K [[buffer(11)]], \
+    uint3 tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+  i8mm_pswiglu_impl<T, PER_N, BIAS>(A, Bg, Bu, D, as_p, wsg, wsu, bg_p, bu_p, M, N, K, tgid, sg); \
+} \
+kernel void i8mm_pswiglue_##NAME( \
+    device int8_t* A [[buffer(0)]], device int8_t* Bg [[buffer(1)]], device int8_t* Bu [[buffer(2)]], \
+    device T* D [[buffer(3)]], const device float* as_p [[buffer(4)]], \
+    const device float* wsg [[buffer(5)]], const device float* wsu [[buffer(6)]], \
+    const device T* bg_p [[buffer(7)]], const device T* bu_p [[buffer(8)]], \
+    constant uint& M [[buffer(9)]], constant uint& N [[buffer(10)]], constant uint& K [[buffer(11)]], \
+    uint3 tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+  i8mm_pswiglue_impl<T, PER_N, BIAS>(A, Bg, Bu, D, as_p, wsg, wsu, bg_p, bu_p, M, N, K, tgid, sg); \
+}
+#define I8PSW(S, T) \
+I8PSW_ONE(S##_n, T, true, false) I8PSW_ONE(S##_nb, T, true, true) \
+I8PSW_ONE(S##_t, T, false, false) I8PSW_ONE(S##_tb, T, false, true)
+"""
+
+
+def _get_paired_lib(dtype):
+    lib = _libs_paired.get(dtype)
+    if lib is None:
+        s, t = _MSL_TYPES[dtype]
+        lib = torch.mps.compile_shader(f"{_MSL_PAIRED_BODY}\nI8PSW({s}, {t})\n")
+        _libs_paired[dtype] = lib
+    return lib
+
+
+def _prep_wscale(ws):
+    ws = ws.reshape(-1)
+    if ws.dtype != torch.float32:
+        ws = ws.float()
+    return ws if ws.is_contiguous() else ws.contiguous()
+
+
+def _prep_bias(b, dtype):
+    if b is None:
+        return None
+    if b.dtype != dtype:
+        b = b.to(dtype)
+    return b if b.is_contiguous() else b.contiguous()
+
+
+def _dispatch_paired_swiglu(a8, a_scale, wg, wsg, bg, wu, wsu, bu, out_dtype):
+    M, K = a8.shape
+    N = wg.shape[0]
+    wsg = _prep_wscale(wsg)
+    wsu = _prep_wscale(wsu)
+    bg = _prep_bias(bg, out_dtype)
+    bu = _prep_bias(bu, out_dtype)
+    out = torch.empty(M, N, device=a8.device, dtype=out_dtype)
+    name = f"{_ACT_SUFFIX[out_dtype]}_{'n' if wsg.numel() > 1 else 't'}{'' if bg is None else 'b'}"
+    args = (a8, wg, wu, out, a_scale, wsg, wsu, out if bg is None else bg, out if bu is None else bu, M, N, K)
+    lib = _get_paired_lib(out_dtype)
+    full_m, full_n = M // 64, N // 64
+    if full_m and full_n:
+        getattr(lib, "i8mm_pswiglu_" + name)(*args, threads=(full_m * full_n * 128, 1, 1), group_size=(128, 1, 1))
+    edge = (-(-N // 64) if M % 64 else 0) + (full_m if N % 64 else 0)
+    if edge:
+        getattr(lib, "i8mm_pswiglue_" + name)(*args, threads=(edge * 128, 1, 1), group_size=(128, 1, 1))
+    return out
+
+
+def _verify_paired():
+    if _env.get("ASFP8_PAIRED_SWIGLU", "").strip().lower() in ("0", "off", "false", "no"):
+        return False
+    if not _int8_ready():
+        return False
+    try:
+        _get_paired_lib(torch.bfloat16)
+    except Exception as e:
+        print(f"{TAG} paired SwiGLU shader did not compile; using separate gate/up: {e!r}")
+        return False
+    g = torch.Generator().manual_seed(17)
+    for M, N, K in ((256, 256, 512), (200, 200, 512), (317, 192, 256)):
+        a8 = torch.randint(-127, 128, (M, K), generator=g, dtype=torch.int8).to("mps")
+        asc = (torch.rand(M, generator=g) * 0.02 + 0.005).to("mps")
+        wg = torch.randint(-127, 128, (N, K), generator=g, dtype=torch.int8).to("mps")
+        wu = torch.randint(-127, 128, (N, K), generator=g, dtype=torch.int8).to("mps")
+        for per_n in (True, False):
+            wsg = ((torch.rand(N, generator=g) if per_n else torch.rand(1, generator=g)) * 0.02 + 0.005).to("mps")
+            wsu = ((torch.rand(N, generator=g) if per_n else torch.rand(1, generator=g)) * 0.02 + 0.005).to("mps")
+            for has_b in (False, True):
+                bg = (torch.randn(N, generator=g) * 0.1).to(torch.bfloat16).to("mps") if has_b else None
+                bu = (torch.randn(N, generator=g) * 0.1).to(torch.bfloat16).to("mps") if has_b else None
+                rg = _int8_matmul(a8, asc, wg, wsg, bg, torch.bfloat16).float()
+                ru = _int8_matmul(a8, asc, wu, wsu, bu, torch.bfloat16).float()
+                ref = ((rg / (1.0 + torch.exp(-rg))) * ru).to(torch.bfloat16)
+                got = _dispatch_paired_swiglu(a8, asc, wg, wsg, bg, wu, wsu, bu, torch.bfloat16)
+                if not torch.equal(got, ref):
+                    rel = ((got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-12)).item()
+                    if rel > 1e-3:
+                        print(f"{TAG} paired SwiGLU self-check mismatch at {(M, N, K)} per_n={per_n} bias={has_b} (rel {rel:.3g}).")
+                        return False
+    return True
+
+
+def _paired_swiglu_ready():
+    r = _caps._kernel_ready.get("int8_paired")
+    if r is not None:
+        return r
+    return _caps.kernel_ready("int8_paired", _verify_paired)
+
+
+def _int8_paired_swiglu_from_q(a8, a_scale, wg, wsg, bg, wu, wsu, bu, out_dtype):
+    """Return [M, N] out_dtype = silu(a @ wg^T) * (a @ wu^T) via one interleaved BK=32 INT8 kernel,
+    or None if ineligible/unavailable so the caller falls back to two _int8_linear_from_q calls."""
+    if not fused_ok() or out_dtype not in _ACT_SUFFIX:
+        return None
+    M, K = a8.shape
+    if (M < 512 or K % 32 or wg.shape != wu.shape or wg.shape[1] != K or wg.shape[0] < 64
+            or (wsg.numel() > 1) != (wsu.numel() > 1) or (bg is None) != (bu is None)):
+        return None
+    if not _paired_swiglu_ready():
+        return None
+    try:
+        return _dispatch_paired_swiglu(a8, a_scale, wg, wsg, bg, wu, wsu, bu, out_dtype)
+    except Exception as e:
+        fused_failed("paired SwiGLU", e)
+        return None
 
 
 def _quantize_activation(x2d, rotate):

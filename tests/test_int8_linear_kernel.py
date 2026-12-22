@@ -505,3 +505,20 @@ def test_shared_activation_takes_the_producers_quantization(monkeypatch):
         patch._int8_linear_kernel(x, w, ws, None, False)
         assert calls == [False]
     assert patch._shared is None
+
+
+@requires_mps
+@pytest.mark.parametrize("N", [256, 200, 1000])
+@pytest.mark.parametrize("M", [193, 200, 255, 257, 1000, 4296])
+def test_leftover_rows_equal_the_same_rows_in_full_tiles(M, N):
+    """Leftover rows are covered by a full 64-row tile that overlaps the one above it. Every row must
+    match the same row of an input padded to whole tiles, where nothing overlaps."""
+    from _patches import int8_linear_kernel_mps as I
+    g = torch.Generator().manual_seed(M + N)
+    full = -(-M // 64) * 64
+    x = torch.randn(full, 512, generator=g).to("mps", torch.bfloat16)
+    w = torch.randint(-127, 128, (N, 512), dtype=torch.int8, generator=g).to("mps")
+    scale = (torch.rand(N, 1, generator=g) * 0.01).to("mps")
+    bias = torch.randn(N, generator=g).to("mps", torch.bfloat16)
+    want = I._int8_linear_kernel(x, w, scale, bias, False)[:M]
+    assert torch.equal(I._int8_linear_kernel(x[:M].contiguous(), w, scale, bias, False), want)

@@ -10,7 +10,9 @@ fused into the next norm/quantize, gate and up run as one paired int8 GEMM with 
 its epilogue (ASFP8_PAIRED_SWIGLU=off disables), and Q/K norm + RoPE is one kernel. The last
 block computes queries, gating and MLP only for the image rows the output keeps (text and
 reference rows are dropped right after it), via a fingerprint-checked copy of
-SingleStreamDiT._forward. All of this is bit-identical to the unfused path. Anything the
+SingleStreamDiT._forward. That copy also hands each block's last residual to the next block's
+first pass, and computes the text branch and the RoPE table once per sampling run instead of
+on every step. All of this is bit-identical to the unfused path. Anything the
 fast path doesn't cover (attention patches, masks, seamless tiling, other dtypes/devices)
 runs the original forward.
 DEFAULT ON where compile_shader works; ASFP8_KREA2_FUSED=off disables.
@@ -20,6 +22,7 @@ import sys
 
 import torch
 
+from . import _text_once
 from .int8_linear_kernel_mps import (
     ROWQ_MSL,
     _int8_linear_from_q,
@@ -1065,13 +1068,20 @@ def _attention_forward_trimmed(self, h, h_q, q_attn, q_attn_q, freqs, q_start, t
     return _attn_from_qkvg(self, q, k, v, gate, freqs, q_start, transformer_options)
 
 
-def _block_forward(self, x, vec, freqs, mask=None, timestep_zero_index=None, transformer_options={}, q_slice=None):
+def _block_forward(self, x, vec, freqs, mask=None, timestep_zero_index=None, transformer_options={}, q_slice=None,
+                   pending=None, defer=False):
+    """pending = (gate, y, tzi) is the previous block's last residual, still to be added to x: it goes
+    into this block's first norm pass. With defer=True this block returns (x, its own pending), or
+    (output, None) where the stock forward ran."""
     tzi = timestep_zero_index
-    if not _fast(x) or (tzi is not None and not _edit_mode_ok(x, vec, tzi)):
-        return _orig["SingleStreamBlock"](self, x, vec, freqs, mask, timestep_zero_index, transformer_options)
-    prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
-    if tzi is not None and prescale.shape[0] != 2 * x.shape[0]:
-        return _orig["SingleStreamBlock"](self, x, vec, freqs, mask, timestep_zero_index, transformer_options)
+    fast = _fast(x) and (tzi is None or _edit_mode_ok(x, vec, tzi))
+    mods = self.mod(vec) if fast else None
+    if mods is None or (tzi is not None and mods[0].shape[0] != 2 * x.shape[0]):
+        if pending is not None:
+            x = _gated_add(x, *pending)
+        out = _orig["SingleStreamBlock"](self, x, vec, freqs, mask, timestep_zero_index, transformer_options)
+        return (out, None) if defer else out
+    prescale, preshift, pregate, postscale, postshift, postgate = mods
     attn_projs = tuple(p for n in ("wq", "wk", "wv", "gate") if (p := getattr(self.attn, n, None)) is not None)
     patches = transformer_options.get("patches", {})
     attn_ok = (
@@ -1087,7 +1097,11 @@ def _block_forward(self, x, vec, freqs, mask=None, timestep_zero_index=None, tra
     attn_dir = _direct_group(x, attn_projs) if (attn_ok and D <= 16384 and D % 256 == 0 and _q_ok()) else None
     if attn_dir is not None:
         rot, ((wq8, wqs, wqb), (wk8, wks, wkb), (wv8, wvs, wvb), (wg8, wgs, wgb)) = attn_dir
-        _, q_attn = _norm_mod_q_run(x, self.prenorm, prescale, preshift, rot, tzi, write_out=False)
+        if pending is not None:
+            x, _, q_attn = _gated_add_norm_mod_q_run(x, pending[1], pending[0], self.prenorm, prescale, preshift, rot, tzi, write_out=False)
+            pending = None
+        else:
+            _, q_attn = _norm_mod_q_run(x, self.prenorm, prescale, preshift, rot, tzi, write_out=False)
         a8, as_ = q_attn[1], q_attn[2]
         if trimmed:
             qs0, qs1 = q_slice
@@ -1108,7 +1122,14 @@ def _block_forward(self, x, vec, freqs, mask=None, timestep_zero_index=None, tra
             attn_out = _attn_from_qkvg(self.attn, q, k, v, gate, freqs, 0, transformer_options)
         del q, k, v, gate
     else:
-        h, q_attn = _norm_mod_q(x, self.prenorm, prescale, preshift, *attn_projs, tzi=tzi, skip_write=attn_ok)
+        q_rot = (quant_target(x, *attn_projs) if pending is not None and D <= 16384 and D % 256 == 0 and _q_ok() else None)
+        if q_rot is not None:
+            x, h, q_attn = _gated_add_norm_mod_q_run(x, pending[1], pending[0], self.prenorm, prescale, preshift, q_rot, tzi, write_out=True)
+        else:
+            if pending is not None:
+                x = _gated_add(x, *pending)
+            h, q_attn = _norm_mod_q(x, self.prenorm, prescale, preshift, *attn_projs, tzi=tzi, skip_write=attn_ok)
+        pending = None
         if trimmed:
             qs0, qs1 = q_slice
             if q_attn is not None and h.stride(0) == 0 and h.stride(1) == 0 and h.stride(2) == 0:
@@ -1183,7 +1204,32 @@ def _block_forward(self, x, vec, freqs, mask=None, timestep_zero_index=None, tra
         with shared_activation(h, q_mlp):
             mlp_out = self.mlp(h)
         del h, q_mlp
+    if defer:
+        return x, (postgate, mlp_out, tzi)
     return _gated_add(x, postgate, mlp_out, tzi)
+
+
+def _krea2_extra_conds(self, **kwargs):
+    return _text_once.pin(self, _orig["Krea2.extra_conds"](self, **kwargs), kwargs)
+
+
+def _rope_table(self, pos, layout):
+    """pe_embedder(pos), kept between steps: ComfyUI computes it on the CPU in fp64, which waits for the
+    GPU to finish everything queued before it. layout is all that pos depends on."""
+    from comfy.ldm.flux.layers import EmbedND
+    emb = self.pe_embedder
+    if (type(emb) is not EmbedND or not _mod_uses_fn(emb, EmbedND.forward) or "process_img" in self.__dict__
+            or type(self).process_img is not _orig.get("SingleStreamDiT.process_img") or not torch.is_inference_mode_enabled()):
+        return emb(pos)
+    key = (layout, emb.dim, emb.theta, tuple(emb.axes_dim), str(pos.device))
+    cache = self.__dict__.setdefault("_asfp8_rope", {})
+    freqs = cache.pop(key, None)
+    if freqs is None:
+        freqs = emb(pos)
+        while len(cache) >= 2:      # positive and negative prompts of different lengths
+            cache.pop(next(iter(cache)))
+    cache[key] = freqs
+    return freqs
 
 
 def _dit_forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
@@ -1209,9 +1255,9 @@ def _dit_forward(self, x, timesteps, context, attention_mask=None, ref_latents=N
     bs, _, h_orig, w_orig = x.shape
     patch = self.patch
 
-    context = self._unpack_context(context)
     img, imgpos, h_, w_ = self.process_img(x)
     img_tokens = img.shape[1]
+    layout = [bs, (h_, w_)]
     timestep_zero_index = None
     ref_method = kwargs.get("ref_latents_method", self.default_ref_method)
     if ref_method is not None and ref_latents is not None and len(ref_latents) > 0:
@@ -1223,7 +1269,8 @@ def _dit_forward(self, x, timesteps, context, attention_mask=None, ref_latents=N
                 rb, rc, rt, rh5, rw5 = ref.shape
                 ref = ref.reshape(rb * rt, rc, rh5, rw5)
             ref = comfy.utils.repeat_to_batch_size(ref, bs)
-            kontext, kontext_ids, _, _ = self.process_img(ref, index=index)
+            kontext, kontext_ids, ref_h, ref_w = self.process_img(ref, index=index)
+            layout.append((ref_h, ref_w))
             ref_tokens.append(kontext)
             ref_pos.append(kontext_ids)
             ref_num_tokens.append(kontext.shape[1])
@@ -1242,8 +1289,8 @@ def _dit_forward(self, x, timesteps, context, attention_mask=None, ref_latents=N
         t0 = self.tmlp(timestep_embedding(torch.zeros_like(timesteps), self.tdim).unsqueeze(1).to(img.dtype))
         tvec = torch.cat((tvec, self.tproj(t0)), dim=0)
 
-    context = self.txtfusion(context, mask=None, transformer_options=transformer_options)
-    context = self.txtmlp(context)
+    context = _text_once.tokens(self, context, lambda: self.txtmlp(self.txtfusion(
+        self._unpack_context(context), mask=None, transformer_options=transformer_options)))
 
     txtlen = context.shape[1]
     device = context.device
@@ -1256,7 +1303,7 @@ def _dit_forward(self, x, timesteps, context, attention_mask=None, ref_latents=N
 
     pos = torch.cat((txtpos, imgpos), dim=1)
     del txtpos, imgpos
-    freqs = self.pe_embedder(pos)
+    freqs = _rope_table(self, pos, (txtlen, *layout))
     del pos
 
     n_blocks = len(self.blocks)
@@ -1266,26 +1313,36 @@ def _dit_forward(self, x, timesteps, context, attention_mask=None, ref_latents=N
     prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), x.device, transformer_options)
     enable_graph = self.diffusion_graphs and not patches and "optimized_attention_override" not in transformer_options
     last_trimmed = False
+    pending = None      # the previous block's last residual, added in the next block's first pass
     for i, block in enumerate(self.blocks):
         transformer_options["block_index"] = i
         is_last = (i == n_blocks - 1 and _mod_uses_fn(block, _block_forward)
                    and (txtlen > 0 or img_tokens < combined.shape[1]))
-        def core(block=block, is_last=is_last):
-            nonlocal combined, last_trimmed
+        fused = _mod_uses_fn(block, _block_forward)
+        def core(block=block, is_last=is_last, fused=fused, defer=i < n_blocks - 1):
+            nonlocal combined, last_trimmed, pending
+            if pending is not None and not fused:
+                combined, pending = _gated_add(combined, *pending), None
             if is_last:
                 output = _block_forward(
                     block, combined, tvec, freqs, None,
                     timestep_zero_index=timestep_zero_index,
                     transformer_options=transformer_options,
                     q_slice=(txtlen, txtlen + img_tokens),
+                    pending=pending,
                 )
+                pending = None
                 if output.shape[1] == img_tokens:
                     combined = output
                     last_trimmed = True
                     return
+                combined = output
+            elif fused:
+                output = _block_forward(block, combined, tvec, freqs, None, timestep_zero_index=timestep_zero_index,
+                                        transformer_options=transformer_options, pending=pending, defer=defer)
+                combined, pending = output if defer else (output, None)
             else:
-                output = block(combined, tvec, freqs, None, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
-            combined.copy_(output)
+                combined = block(combined, tvec, freqs, None, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
 
         comfy.model_prefetch.prefetch_queue_pop(
             prefetch_queue, x.device, block, combined.dtype, core=core, enable_graph=enable_graph,
@@ -1336,8 +1393,12 @@ def install():
     _orig["SingleStreamDiT._forward"] = km.SingleStreamDiT._forward
     if _upstream.fingerprint(km.SingleStreamDiT._forward) in _upstream.KNOWN.get(key, ()):
         km.SingleStreamDiT._forward = _dit_forward
+        _orig["SingleStreamDiT.process_img"] = km.SingleStreamDiT.process_img
+        import comfy.model_base
+        _orig["Krea2.extra_conds"] = comfy.model_base.Krea2.extra_conds
+        comfy.model_base.Krea2.extra_conds = _krea2_extra_conds
     else:
         print(f"{TAG} ComfyUI's SingleStreamDiT._forward is a version this pack doesn't know; "
-              f"keeping it (the last-block trim is off, everything else stays fused).", flush=True)
+              f"keeping it (the last-block trim and the once-per-run text branch are off, everything else stays fused).", flush=True)
     _installed = True
     print(f"{TAG} Krea2 norm/modulation/RoPE/gating fused on MPS (self-check on first use).")

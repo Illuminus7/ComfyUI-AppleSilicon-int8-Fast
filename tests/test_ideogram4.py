@@ -391,3 +391,161 @@ def test_fused_attention_matches_stock(IG, monkeypatch):
         assert not IG._att_eligible(blk.attention, x_t, None, freqs_t,
                                     {"optimized_attention_override": lambda *a, **k: None})
         assert not IG._att_eligible(blk.attention, x_t, None, freqs_t, {"torus": [object()]})
+
+
+def _toy_model(int8, layers=3):
+    import comfy.ldm.ideogram4.model as im
+    import comfy.ops
+    torch.manual_seed(5)
+    m = im.Ideogram4Transformer2DModel(
+        num_attention_heads=HEADS, attention_head_dim=256, num_layers=layers, intermediate_size=FFN, adaln_dim=ADALN,
+        in_channels=32, llm_features_dim=128, ref_in_channels=128, operations=comfy.ops.disable_weight_init)
+    for p in m.parameters():
+        p.data.normal_(0, 0.05)
+    for n, p in m.named_parameters():
+        if "norm" in n:
+            p.data.normal_(1.0, 0.1)
+    m = m.to("mps", torch.bfloat16)
+    for blk in m.layers if int8 else ():
+        blk.attention.qkv, blk.attention.o = _Int8Linear(blk.attention.qkv), _Int8Linear(blk.attention.o)
+        ff = blk.feed_forward
+        ff.w1, ff.w2, ff.w3 = _Int8Linear(ff.w1), _Int8Linear(ff.w2), _Int8Linear(ff.w3)
+    return m
+
+
+@pytest.fixture
+def backbone(IG, monkeypatch):
+    """The fused blocks installed; returns run(model, ours, ...) with our backbone or ComfyUI's."""
+    import comfy.ldm.ideogram4.model as im
+    from _patches import attention_mps as A, int8_linear_kernel_mps as I
+    assert IG._ready() and I._verify() and A._verify(256)
+    monkeypatch.setitem(IG._orig, "backbone", IG._orig.get("backbone", im.Ideogram4Transformer._backbone))
+    monkeypatch.setitem(IG._orig, "att", im.Ideogram4Attention.forward)
+    monkeypatch.setattr(im.Ideogram4TransformerBlock, "forward", IG._block_forward)
+    monkeypatch.setattr(IG, "_att_fast_ok", True)
+    monkeypatch.setattr(A, "_installed", True)
+    monkeypatch.setattr(IG, "direct_int8_target", lambda x, lin: (lin.weight, False) if isinstance(lin, _Int8Linear) else None)
+    monkeypatch.setattr(IG, "quant_target", lambda x, *lins: False if any(isinstance(l, _Int8Linear) for l in lins) else None)
+
+    def run(m, ours, x, ts, ctx, opts=None, **kw):
+        monkeypatch.setattr(im.Ideogram4Transformer, "_backbone", IG._backbone if ours else IG._orig["backbone"])
+        return m._forward(x, ts, ctx, transformer_options=dict(opts or {}), **kw)
+    return run
+
+
+def _model_inputs(B=1, seed=9):
+    g = torch.Generator().manual_seed(seed)
+    dt = ("mps", torch.bfloat16)
+    return (torch.randn(B, 32, 24, 24, generator=g).to(*dt), torch.full((B,), 0.6, device="mps"),
+            torch.randn(B, 37, 128, generator=g).to(*dt), torch.randn(B, 32, 10, 8, generator=g).to(*dt))
+
+
+@requires_mps
+@pytest.mark.parametrize("int8", [False, True])
+@pytest.mark.parametrize("case", ["text", "refs", "no text", "masked", "batch", "tiled"])
+def test_backbone_with_deferred_residuals_is_bit_identical(IG, backbone, monkeypatch, int8, case):
+    """Our _backbone hands each block's last residual to the next block's first pass; ComfyUI's, over the
+    same fused blocks, adds it in the block. Same bits, whichever way the attention and projections run."""
+    m = _toy_model(int8)
+    x, ts, ctx, ref = _model_inputs(2 if case == "batch" else 1)
+    kw = {"ref_latents": [ref]} if case == "refs" else {}
+    if case == "masked":
+        kw["attention_mask"] = (torch.arange(37, device="mps") < 30).long()[None]
+    if case == "tiled":
+        kw["opts"] = {"seamless_tiling": (True, True)}
+    folded, real = [], IG._gres
+    monkeypatch.setattr(IG, "_gres", lambda x2, o2, ng, gate, L, nn=None, *a, **k: folded.append(
+        any(nn is b.attention_norm1 for b in m.layers)) or real(x2, o2, ng, gate, L, nn, *a, **k))
+    with torch.inference_mode():
+        want = backbone(m, False, x, ts, None if case == "no text" else ctx, **kw)
+        assert not any(folded)
+        folded.clear()
+        got = backbone(m, True, x, ts, None if case == "no text" else ctx, **kw)
+    assert sum(folded) == len(m.layers) - 1, "a residual was not folded into the next block"
+    assert torch.equal(got, want)
+
+
+@requires_mps
+@pytest.mark.parametrize("other", ["forward hook", "own forward", "failing shader"])
+def test_backbone_finishes_the_residual_before_a_block_that_is_not_ours(IG, backbone, monkeypatch, other):
+    m = _toy_model(True)
+    x, ts, ctx, _ = _model_inputs()
+    seen, blk = [], m.layers[1]
+    if other == "forward hook":
+        blk.register_forward_pre_hook(lambda mod, args: seen.append(args[0].clone()))
+    elif other == "own forward":
+        real = type(blk).forward.__get__(blk)
+        blk.forward = lambda x_, *a, **k: seen.append(x_.clone()) or real(x_, *a, **k)
+    with torch.inference_mode():
+        want = backbone(m, False, x, ts, ctx)
+        if other == "failing shader":         # the block falls back to stock, with the residual added
+            from _patches import int8_linear_kernel_mps as I
+            monkeypatch.setattr(IG, "fused_failed", lambda what, e: None)
+            real_block, n = IG._fused_block, []
+
+            def flaky(*a, **k):
+                n.append(1)
+                if len(n) == 2:
+                    raise RuntimeError("test")
+                return real_block(*a, **k)
+            monkeypatch.setattr(IG, "_fused_block", flaky)
+            assert I.fused_ok()
+        got = backbone(m, True, x, ts, ctx)
+    if other == "failing shader":
+        assert len(n) == 3 and _err(got, want) < 0.02
+    else:
+        assert len(seen) == 2 and torch.equal(seen[0], seen[1]) and torch.equal(got, want)
+
+
+@requires_mps
+def test_paired_swiglu_is_bit_identical_in_the_block(IG, backbone, monkeypatch):
+    from _patches import int8_linear_kernel_mps as I
+    assert I._paired_swiglu_ready()
+    m = _toy_model(True)
+    x, ts, ctx, _ = _model_inputs()
+    calls, real = [], IG._int8_paired_swiglu_from_q
+    with torch.inference_mode():
+        monkeypatch.setattr(IG, "_int8_paired_swiglu_from_q", lambda *a: calls.append(real(*a)) or calls[-1])
+        got = backbone(m, True, x, ts, ctx)
+        assert len(calls) == len(m.layers) and all(c is not None for c in calls)
+        monkeypatch.setattr(IG, "_int8_paired_swiglu_from_q", lambda *a: None)
+        assert torch.equal(backbone(m, True, x, ts, ctx), got)
+
+
+@requires_mps
+def test_text_is_projected_once_per_sampling_run(IG, backbone, monkeypatch):
+    import gc
+    from types import SimpleNamespace
+    import comfy.conds
+    from _patches import _text_once
+    m = _toy_model(True)
+    x, ts, ctx, ref = _model_inputs()
+    monkeypatch.setitem(IG._orig, "Ideogram4.extra_conds",
+                        lambda self, **kw: {"c_crossattn": comfy.conds.CONDRegular(kw["cross_attn"])})
+    base = SimpleNamespace(get_dtype_inference=lambda: torch.bfloat16)
+    calls, real = [], m.llm_cond_proj.forward
+    m.llm_cond_proj.forward = lambda t: calls.append(t.shape[1]) or real(t)
+    with torch.inference_mode():
+        def pin(**kw):
+            c = IG._extra_conds(base, cross_attn=ctx.float().cpu(), noise=torch.zeros(1, 32, 24, 24), device=torch.device("mps"), **kw)
+            return c["c_crossattn"].process_cond(batch_size=1).cond
+        assert pin(hooks=object()).device.type == "cpu" and not _text_once._pinned
+        pinned = pin()
+        for kw in ({}, {"ref_latents": [ref]}):       # with references the last 3 prompt tokens are cut off
+            want = backbone(m, False, x, ts, ctx, **kw)
+            calls.clear()
+            for _ in range(3):
+                assert torch.equal(backbone(m, True, x, ts, pinned, **kw), want)
+            assert calls == [34 if kw else 37]
+        calls.clear()
+        backbone(m, True, x, ts, pinned.clone())      # any other tensor is projected as usual
+        assert calls == [37]
+    del pinned
+    gc.collect()
+    assert not _text_once._pinned
+
+
+def test_backbone_installs_only_on_the_copied_upstream_version(IG):
+    import comfy.ldm.ideogram4.model as im
+    from _patches import _upstream
+    assert _upstream.fingerprint(IG._orig.get("backbone", im.Ideogram4Transformer._backbone)) in _upstream.KNOWN[IG._BACKBONE_KEY]

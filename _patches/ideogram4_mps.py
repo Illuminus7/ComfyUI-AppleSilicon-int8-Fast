@@ -10,6 +10,11 @@ become four shaders with fp32 math, rounded once to the model dtype:
   swiglu2         silu(w1 x) * w3 x from the two projections    (+ int8 for w2)
   gres            x + gate * RMSNorm(ffn)
 
+The last gres of a block and the norm_scale of the next one also run as one gres_norm_scale, and w1,
+w3 and the SwiGLU as one paired int8 GEMM (ASFP8_PAIRED_SWIGLU=off disables). For the former the
+model's _backbone is replaced by a fingerprint-checked copy, which also projects the text features once
+per sampling run instead of on every step. All of this is bit-identical to the separate passes.
+
 When the next projection runs the W8A8 kernel, the shader also writes its rotated int8 input
 (bit-identical to the separate quantize pass), so w1 and w3 share one quantization and w2 reads
 the SwiGLU's int8 output directly. Per-token adaLN rows, LoRA-hooked or non-int8 projections,
@@ -30,9 +35,12 @@ import sys
 import torch
 import torch.nn.functional as F
 
+from . import _text_once
 from .int8_linear_kernel_mps import (
     ROWQ_MSL,
     _int8_linear_from_q,
+    _int8_paired_swiglu_from_q,
+    _quantize_activation,
     direct_int8_target,
     fused_failed,
     fused_ok,
@@ -670,15 +678,39 @@ def _att_eligible(att, x, attn_mask, freqs_cis, transformer_options):
     return A._cap_ready("attention_d256", lambda: A._verify(256))
 
 
-def _fused_attn(x2, B, L, D, norm1, s_msa, att, freqs_cis):
+def _enter(x2, L, norm, mod, convrot, pending, write_out=True):
+    """The block's first pass: (x2, h, q) with h / q as from _norm_scale. pending = (ffn output, its norm,
+    gate) is the previous block's last residual, still to be added to x2: it joins this pass."""
+    if pending is None:
+        return (x2, *_norm_scale(x2, norm, mod, L, convrot, write_out))
+    f, norm_f, gate = pending
+    return _gres(x2, f, norm_f, gate, L, norm, mod, convrot, write_out)
+
+
+def _finish(x, pending):
+    """x with the previous block's pending residual added."""
+    if pending is None:
+        return x
+    f, norm_f, gate = pending
+    B, L, D = x.shape
+    if fused_ok():
+        try:
+            return _gres(x.view(B * L, D), f, norm_f, gate, L)[0].view(B, L, D)
+        except Exception as e:
+            fused_failed("Ideogram 4 block", e)
+    return x + gate.view(B, 1, D).to(x.dtype) * norm_f(f.view(B, L, D))
+
+
+def _fused_attn(x2, B, L, D, norm1, s_msa, att, freqs_cis, pending=None):
+    """(x2 with pending added, attention output)."""
     from . import attention_mps as A
     d_qkv = _direct(x2, att.qkv)
     if d_qkv is not None:
-        _, q_act = _norm_scale(x2, norm1, s_msa, L, d_qkv[3], write_out=False)
+        x2, _, q_act = _enter(x2, L, norm1, s_msa, d_qkv[3], pending, write_out=False)
         qkv = _int8_linear_from_q(q_act[1], q_act[2], d_qkv[0], d_qkv[1], d_qkv[2], (B * L,), x2.dtype)
         del q_act
     else:
-        h, q_act = _norm_scale(x2, norm1, s_msa, L, quant_target(x2, att.qkv), write_out=True)
+        x2, h, q_act = _enter(x2, L, norm1, s_msa, quant_target(x2, att.qkv), pending)
         h3 = h.view(B, L, D)
         with shared_activation(h3, q_act):
             qkv = att.qkv(h3)
@@ -698,7 +730,7 @@ def _fused_attn(x2, B, L, D, norm1, s_msa, att, freqs_cis):
         del qkv
         o = A._flash_bf16(q, k, v, 256 ** -0.5)
         del q, k, v
-    return att.o(o.view(B, L, D))
+    return x2, att.o(o.view(B, L, D))
 
 
 def _eligible(self, x, adaln_input):
@@ -723,19 +755,21 @@ def _direct(x, linear):
     return w._qdata, w._params.scale, linear.bias, convrot
 
 
-def _block_forward(self, x, attn_mask, freqs_cis, adaln_input, transformer_options={}):
+def _block_forward(self, x, attn_mask, freqs_cis, adaln_input, transformer_options={}, pending=None, defer=False):
+    """pending is the previous block's last residual, still to be added to x (see _enter). With defer=True
+    this block returns (x, its own pending), or (output, None) where the stock forward ran."""
     import comfy.model_management
-    if (comfy.model_management.in_training or not fused_ok() or not _eligible(self, x, adaln_input)
-            or not _ready()):
-        return _orig["block"](self, x, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
-    try:
-        return _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options)
-    except Exception as e:
-        fused_failed("Ideogram 4 block", e)
-        return _orig["block"](self, x, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
+    if (not comfy.model_management.in_training and fused_ok() and _eligible(self, x, adaln_input)
+            and _ready()):
+        try:
+            return _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options, pending, defer)
+        except Exception as e:
+            fused_failed("Ideogram 4 block", e)
+    out = _orig["block"](self, _finish(x, pending), attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
+    return (out, None) if defer else out
 
 
-def _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options):
+def _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options, pending=None, defer=False):
     B, L, D = x.shape
     x2 = x.view(B * L, D)
     # [B, 1, 4D] -> fp32 rows: 1 + scale_msa, tanh(gate_msa), 1 + scale_mlp, tanh(gate_mlp)
@@ -746,13 +780,14 @@ def _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options
     # attention: fast-path merges qkv norm/quant, RMSNorm+MRoPE+BHLD, and regS/INT8 flash attention
     att = self.attention
     if _att_eligible(att, x, attn_mask, freqs_cis, transformer_options):
-        attn_out = _fused_attn(x2, B, L, D, self.attention_norm1, s_msa, att, freqs_cis)
+        x2, attn_out = _fused_attn(x2, B, L, D, self.attention_norm1, s_msa, att, freqs_cis, pending)
     else:
-        h, q = _norm_scale(x2, self.attention_norm1, s_msa, L, quant_target(x2, att.qkv))
+        x2, h, q = _enter(x2, L, self.attention_norm1, s_msa, quant_target(x2, att.qkv), pending)
         h = h.view(B, L, D)
         with shared_activation(h, q):
             attn_out = att(h, attn_mask, freqs_cis, transformer_options=transformer_options)
         del h, q
+    del pending
 
     # x + tanh(gate) * RMSNorm(attn), then RMSNorm * (1 + scale) for w1 / w3 (one shared quantization)
     ff = self.feed_forward
@@ -764,9 +799,12 @@ def _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options
     convrot = d1[3] if direct else quant_target(x2, ff.w1, ff.w3)
     xm, h, q = _gres(x2, o2, self.attention_norm2, g_msa, L, self.ffn_norm1, s_mlp, convrot, write_out=not direct)
     del attn_out, o2
+    s = a = b = None
     if direct:
-        a = _int8_linear_from_q(q[1], q[2], d1[0], d1[1], d1[2], (B * L,), x.dtype)
-        b = _int8_linear_from_q(q[1], q[2], d3[0], d3[1], d3[2], (B * L,), x.dtype)
+        s = _int8_paired_swiglu_from_q(q[1], q[2], *d1[:3], *d3[:3], x.dtype)     # silu(w1) * w3
+        if s is None:
+            a = _int8_linear_from_q(q[1], q[2], *d1[:3], (B * L,), x.dtype)
+            b = _int8_linear_from_q(q[1], q[2], *d3[:3], (B * L,), x.dtype)
     else:
         with shared_activation(h, q):
             a, b = ff.w1(h), ff.w3(h)
@@ -778,13 +816,17 @@ def _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options
     del h, q
 
     # silu(w1) * w3, int8 for w2 when it runs the kernel
-    d2 = _direct(a, ff.w2)
+    d2 = _direct(a if s is None else s, ff.w2)
     if d2 is not None:
-        _, q = _swiglu2(a, b, d2[3], write_out=False)
-        del a, b
-        f = _int8_linear_from_q(q[1], q[2], d2[0], d2[1], d2[2], (B * L,), x.dtype)
+        q = _swiglu2(a, b, d2[3], write_out=False)[1] if s is None else (d2[3], *_quantize_activation(s, d2[3]))
+        del a, b, s
+        f = _int8_linear_from_q(q[1], q[2], *d2[:3], (B * L,), x.dtype)
     else:
-        s, q = _swiglu2(a, b, quant_target(a, ff.w2))
+        if s is None:
+            s, q = _swiglu2(a, b, quant_target(a, ff.w2))
+        else:
+            convrot = quant_target(s, ff.w2)
+            q = None if convrot is None else (convrot, *_quantize_activation(s, convrot))
         del a, b
         with shared_activation(s, q):
             f = ff.w2(s)
@@ -792,11 +834,98 @@ def _fused_block(self, x, attn_mask, freqs_cis, adaln_input, transformer_options
     f = f.reshape(B * L, D)
     if not f.is_contiguous():
         f = f.contiguous()
+    if defer:
+        return xm.view(B, L, D), (f, self.ffn_norm2, g_mlp)
     out, _, _ = _gres(xm, f, self.ffn_norm2, g_mlp, L)
     return out.view(B, L, D)
 
 
+def _extra_conds(self, **kwargs):
+    return _text_once.pin(self, _orig["Ideogram4.extra_conds"](self, **kwargs), kwargs)
+
+
+def _ours(layer):
+    return (type(layer).forward is _block_forward and "forward" not in layer.__dict__
+            and not layer._forward_hooks and not layer._forward_pre_hooks)
+
+
+def _backbone(self, llm_features, ref_tokens, img_tokens, t, position_ids, text_mask, grid, transformer_options={}):
+    """ComfyUI's Ideogram4Transformer._backbone, with the text projection kept between steps and each
+    block's last residual handed to the next block."""
+    import comfy.model_management as mm
+    import comfy.model_prefetch
+    from comfy.ldm.ideogram4 import model as im
+    if mm.in_training or img_tokens.device.type != "mps":
+        return _orig["backbone"](self, llm_features, ref_tokens, img_tokens, t, position_ids, text_mask, grid,
+                                 transformer_options=transformer_options)
+    B, L_img, _ = img_tokens.shape
+    device = img_tokens.device
+
+    t_cond = self.t_embedding(t, dtype=img_tokens.dtype)
+    if t.dim() == 1:
+        t_cond = t_cond.unsqueeze(1)
+    adaln_input = F.silu(self.adaln_proj(t_cond))
+
+    parts = []
+    L_text = 0
+    if llm_features is not None:
+        L_text = llm_features.shape[1]
+        if text_mask is None:
+            parts.append(_text_once.tokens(self, llm_features, lambda: self.llm_cond_proj(self.llm_cond_norm(llm_features))))
+        else:
+            text_mask = text_mask.to(llm_features.dtype).unsqueeze(-1)
+            parts.append(self.llm_cond_proj(self.llm_cond_norm(llm_features * text_mask)) * text_mask)
+    if ref_tokens is not None:
+        parts.append(self.ref_latent_proj(ref_tokens))
+    parts.append(self.input_proj(img_tokens))
+    h = torch.cat(parts, dim=1)
+    del parts
+    L_cond = h.shape[1] - L_img
+
+    is_image = torch.zeros(h.shape[1], dtype=torch.long, device=device)
+    is_image[L_cond:] = 1
+    h = h + self.embed_image_indicator(is_image, out_dtype=h.dtype)
+    if self.reference_latent_indicator is not None:
+        is_ref = torch.zeros(h.shape[1], dtype=torch.long, device=device)
+        is_ref[L_text:L_cond] = 1
+        h = h + self.reference_latent_indicator(is_ref, out_dtype=h.dtype)
+
+    freqs_cis = im.precompute_freqs_cis(
+        self.head_dim, position_ids.transpose(0, 1), self.rope_theta,
+        rope_dims=self.mrope_section, interleaved_mrope=True, device=device,
+    )
+    freqs_cis = im._split_half_rope_matrix(freqs_cis)
+    tiling = transformer_options.get("seamless_tiling")
+    if tiling:
+        texts = [(0, L_text)] if ref_tokens is None else []
+        transformer_options["torus"] = [im.torus_layout(h.shape[1], [(L_cond, 1)], texts, (1,) + grid, tiling, freqs_cis[0, L_cond:, 0], split_half=True)]
+
+    attn_mask = None
+    if text_mask is not None:
+        segment_ids = torch.ones(B, h.shape[1], dtype=torch.long, device=device)
+        segment_ids[:, :L_text][text_mask[..., 0] == 0] = im.SEQUENCE_PADDING_INDICATOR
+        attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
+        attn_mask = torch.zeros_like(attn_mask, dtype=h.dtype).masked_fill_(~attn_mask, -torch.finfo(h.dtype).max)
+
+    prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), device, transformer_options)
+    pending = None      # the previous block's last residual, added in the next block's first pass
+    last = len(self.layers) - 1
+    for i, layer in enumerate(self.layers):
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, layer, h.dtype)
+        transformer_options["block_index"] = i
+        if _ours(layer):
+            h = _block_forward(layer, h, attn_mask, freqs_cis, adaln_input, transformer_options, pending, defer=i < last)
+            h, pending = h if i < last else (h, None)
+        else:
+            h, pending = _finish(h, pending), None
+            h = layer(h, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
+    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
+
+    return self.final_layer(h[:, L_cond:], adaln_input)
+
+
 _EST_KEY = "comfy.model_base:BaseModel.memory_required"
+_BACKBONE_KEY = "comfy.ldm.ideogram4.model:Ideogram4Transformer._backbone"
 
 
 def _install_memory_estimate():
@@ -842,6 +971,15 @@ def install():
     im.Ideogram4TransformerBlock.forward = _block_forward
     _orig["att"] = im.Ideogram4Attention.forward
     _att_fast_ok = _upstream.allow("comfy.ldm.ideogram4.model:Ideogram4Attention.forward", _orig["att"], TAG)
+    _orig["backbone"] = im.Ideogram4Transformer._backbone
+    if _upstream.fingerprint(_orig["backbone"]) in _upstream.KNOWN.get(_BACKBONE_KEY, ()):
+        import comfy.model_base as mb
+        im.Ideogram4Transformer._backbone = _backbone
+        _orig["Ideogram4.extra_conds"] = mb.Ideogram4.extra_conds
+        mb.Ideogram4.extra_conds = _extra_conds
+    else:
+        print(f"{TAG} ComfyUI's Ideogram4Transformer._backbone is a version this pack doesn't know; keeping it "
+              f"(blocks stay fused, their residuals and the text projection run separately).", flush=True)
     _installed = True
     print(f"{TAG} Ideogram 4/4.6 block RMSNorm, adaLN scale/gate, residuals, SwiGLU and QKV+MRoPE attention "
           f"fused on MPS, quantizing for int8 projections/attention (self-check on first use).")

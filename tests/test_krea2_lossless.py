@@ -11,6 +11,8 @@ import torch
 
 from conftest import requires_mps
 
+from _patches import _text_once
+
 COMFY = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 
@@ -235,3 +237,95 @@ def test_dit_forward_installs_only_on_the_copied_upstream_version(K, monkeypatch
     K.install()
     assert km.SingleStreamDiT._forward is K._orig["SingleStreamDiT._forward"]
     assert km.SingleStreamBlock.forward is K._block_forward             # the fused blocks still install
+
+
+@requires_mps
+@pytest.mark.parametrize("stock_block", ["forward hook", "own forward"])
+def test_deferred_residual_is_added_before_a_block_that_is_not_ours(K, fused, stock_block):
+    """Each fused block leaves its last residual to the next one. A block with hooks or a replaced
+    forward must still be called as a module, on the finished sum."""
+    m = _dit(5)
+    m.blocks.append(_dit(6).blocks[0])         # 3 blocks: ours, not ours, ours
+    seen, blk = [], m.blocks[1]
+    if stock_block == "forward hook":
+        blk.register_forward_pre_hook(lambda mod, args: seen.append(args[0].clone()))
+    else:
+        real = type(blk).forward.__get__(blk)
+        blk.forward = lambda x, *a, **k: seen.append(x.clone()) or real(x, *a, **k)
+    g = torch.Generator().manual_seed(12)
+    x = torch.randn(1, 4, 40, 48, generator=g).to("mps", torch.bfloat16)
+    ts = torch.tensor([0.4], device="mps")
+    ctx = (torch.randn(1, 33, 2 * 256, generator=g) * 0.5).to("mps", torch.bfloat16)
+    with torch.inference_mode():
+        want = K._orig["SingleStreamDiT._forward"](m, x, ts, ctx, transformer_options={})
+        got = K._dit_forward(m, x, ts, ctx, transformer_options={})
+    assert len(seen) == 2 and torch.equal(seen[0], seen[1])
+    assert torch.equal(got, want)
+
+
+def _model_context(K, monkeypatch, ctx, batch=1, hooks=None):
+    """The context as ComfyUI's sampler hands it to the model on every step."""
+    import comfy.conds
+    from comfy.samplers import cond_cat
+    monkeypatch.setitem(K._orig, "Krea2.extra_conds",
+                        lambda self, **kw: {"c_crossattn": comfy.conds.CONDRegular(kw["cross_attn"])})
+    base = SimpleNamespace(get_dtype_inference=lambda: torch.bfloat16)
+    kw = {} if hooks is None else {"hooks": hooks}
+    conds = K._krea2_extra_conds(base, cross_attn=ctx, noise=torch.zeros(batch, 4, 40, 48), device=torch.device("mps"), **kw)
+
+    def step(n=1):
+        import comfy.model_management as mm
+        c = cond_cat([{k: v.process_cond(batch_size=batch, area=None) for k, v in conds.items()}] * n)
+        return mm.cast_to_device(c["c_crossattn"], torch.zeros(1, device="mps").device, torch.bfloat16)
+    return step
+
+
+@requires_mps
+def test_text_branch_and_rope_run_once_per_sampling_run(K, fused, monkeypatch):
+    import gc
+    import comfy.ldm.flux.layers as fl
+    import comfy.ldm.krea2.model as km
+    monkeypatch.setitem(K._orig, "SingleStreamDiT.process_img", km.SingleStreamDiT.process_img)
+    m = _dit(7)
+    text, rope = [], []
+    real_text = type(m.txtfusion).forward
+    monkeypatch.setattr(type(m.txtfusion), "forward", lambda self, *a, **k: text.append(1) or real_text(self, *a, **k))
+    real_fn = fl.rope
+    monkeypatch.setattr(fl, "rope", lambda *a, **k: rope.append(1) or real_fn(*a, **k))
+    g = torch.Generator().manual_seed(13)
+    ctx = torch.randn(1, 33, 2 * 256, generator=g) * 0.5
+    size = [(40, 48), (40, 48), (32, 48), (40, 48)]         # a second image size in between
+    with torch.inference_mode():
+        step = _model_context(K, monkeypatch, ctx)
+        for i, (h, w) in enumerate(size):
+            x = torch.randn(1, 4, h, w, generator=g).to("mps", torch.bfloat16)
+            ts = torch.tensor([0.9 - 0.2 * i], device="mps")
+            got = K._dit_forward(m, x, ts, step(), transformer_options={})
+            assert (len(text), len(rope)) == ((1, 3) if i < 2 else (1, 6)), "text branch or RoPE table recomputed"
+            seen = len(text), len(rope)
+            want = K._orig["SingleStreamDiT._forward"](m, x, ts, ctx.to("mps", torch.bfloat16), transformer_options={})
+            assert torch.equal(got, want)
+            del text[seen[0]:], rope[seen[1]:]
+        # another prompt, a batched pair of prompts and a model other than the first are computed afresh
+        other = _model_context(K, monkeypatch, ctx.flip(1))
+        assert not torch.equal(K._dit_forward(m, x, ts, other(), transformer_options={}), got)
+        assert len(text) == 2
+        x2, ts2 = x.repeat(2, 1, 1, 1), ts.repeat(2)
+        K._dit_forward(m, x2, ts2, step(2), transformer_options={})
+        K._dit_forward(m, x2, ts2, step(2), transformer_options={})
+        assert len(text) == 4
+        K._dit_forward(_dit(8), x, ts, step(), transformer_options={})
+        assert len(text) == 5
+    assert _text_once._pinned
+    del step, other
+    gc.collect()
+    assert not _text_once._pinned, "text tokens outlive their sampling run"
+
+
+@requires_mps
+def test_text_branch_is_left_alone_with_hooks_or_outside_inference(K, monkeypatch):
+    ctx = torch.randn(1, 33, 512)
+    with torch.inference_mode():
+        assert _model_context(K, monkeypatch, ctx, hooks=object())() is not None and not _text_once._pinned
+    _model_context(K, monkeypatch, ctx)
+    assert not _text_once._pinned

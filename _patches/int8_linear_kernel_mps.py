@@ -277,7 +277,11 @@ kernel void rotq8p2_##S##_##RS(const device T* x [[buffer(0)]], device char* q [
 // Tiles run in bands of GM row tiles walking N so threadgroups in flight share B (weight) tiles in
 // L2/SLC. Each threadgroup runs 4 independent execution_simdgroup (32x64) matmul2d ops in a 2x2
 // grid (64x128 total) with dynamic_extent K and mode::multiply, eliminating cross-simdgroup barriers
-// and accumulator zero-init. Partial tiles take i8mme; small M takes dedicated GEMV / thin-tile kernels.
+// and accumulator zero-init. When M is not a multiple of BM the last row tile starts at M - BM: it
+// overlaps the tile above and rewrites the same values there, so the leftover rows share the band's
+// cached weights instead of streaming all of them once more in a pass of their own. (Skipping the
+// overlapped rows in the store costs the whole kernel ~20%.) Needs M >= BM. The partial last column
+// takes i8mme; small M takes dedicated GEMV / thin-tile kernels.
 constant constexpr int BM = 64, BN = 128, GM = 32;
 
 template <typename OutT, bool PER_N, bool BIAS>
@@ -285,9 +289,9 @@ inline void i8mm(device int8_t* A, device int8_t* B, device OutT* D, const devic
                  const device float* w_scale, const device OutT* bias, uint M_, uint N_, uint K_,
                  uint3 tgid, uint sg) {
   const int M = M_, N = N_, K = K_;
-  const int tiles_m = M / BM, tiles_n = N / BN;
+  const int tiles_m = (M + BM - 1) / BM, tiles_n = N / BN;
   const int per = GM * tiles_n, first = int(tgid.x) / per * GM, t = int(tgid.x) % per, gsz = min(GM, tiles_m - first);
-  const int n0_base = t / gsz * BN, m0_base = (first + t % gsz) * BM;
+  const int n0_base = t / gsz * BN, m0_base = min((first + t % gsz) * BM, M - BM);
   const int m0 = m0_base + int(sg >> 1) * 32;
   const int n0 = n0_base + int(sg & 1) * 64;
 
@@ -324,17 +328,14 @@ inline void i8mm(device int8_t* A, device int8_t* B, device OutT* D, const devic
   }
 }
 
-// the tiles i8mm leaves: the partial last row band, then the partial last column
+// the tiles i8mm leaves: the partial last column, over all rows
 template <typename OutT, bool PER_N, bool BIAS>
 inline void i8mme(device int8_t* A, device int8_t* B, device OutT* D, const device float* a_scale,
                   const device float* w_scale, const device OutT* bias, uint M_, uint N_, uint K_,
                   uint3 tgid, uint sg) {
   const int M = M_, N = N_, K = K_;
-  const int band = M % BM ? (N + BN - 1) / BN : 0, e = int(tgid.x);
-  const int m0_base = e < band ? M / BM * BM : (e - band) * BM;
-  const int n0_base = e < band ? e * BN : N / BN * BN;
-  const int m0 = m0_base + int(sg >> 1) * 32;
-  const int n0 = n0_base + int(sg & 1) * 64;
+  const int m0 = int(tgid.x) * BM + int(sg >> 1) * 32;
+  const int n0 = N / BN * BN + int(sg & 1) * 64;
   if (m0 >= M || n0 >= N) return;
   const int mr = min(32, M - m0), nr = min(64, N - n0);
 
@@ -888,10 +889,10 @@ inline void i8mm_pswiglu_impl(
     uint3 tgid, uint sg) {
   constexpr int BM = 64, BN = 64, BK = 32, GM = 64;
   const int M = M_, N = N_, K = K_;
-  const int tiles_m = M / BM, tiles_n = N / BN;
+  const int tiles_m = (M + BM - 1) / BM, tiles_n = N / BN;
   const int per = GM * tiles_n, first = int(tgid.x) / per * GM, t = int(tgid.x) % per, gsz = min(GM, tiles_m - first);
   const int n0 = (t / gsz) * BN + int(sg & 1) * 32;
-  const int m0 = (first + t % gsz) * BM + int(sg >> 1) * 32;
+  const int m0 = min((first + t % gsz) * BM, M - BM) + int(sg >> 1) * 32;   // last tile overlaps, as in i8mm
 
   constexpr auto d0 = matmul2d_descriptor(32, 32, BK, false, true, false, matmul2d_descriptor::mode::multiply);
   constexpr auto da = matmul2d_descriptor(32, 32, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -940,11 +941,8 @@ inline void i8mm_pswiglue_impl(
     uint3 tgid, uint sg) {
   constexpr int BM = 64, BN = 64, BK = 32;
   const int M = M_, N = N_, K = K_;
-  const int band = M % BM ? (N + BN - 1) / BN : 0, e = int(tgid.x);
-  const int m0_base = e < band ? M / BM * BM : (e - band) * BM;
-  const int n0_base = e < band ? e * BN : N / BN * BN;
-  const int m0 = m0_base + int(sg >> 1) * 32;
-  const int n0 = n0_base + int(sg & 1) * 32;
+  const int m0 = int(tgid.x) * BM + int(sg >> 1) * 32;
+  const int n0 = N / BN * BN + int(sg & 1) * 32;
   if (m0 >= M || n0 >= N) return;
   const int mr = min(32, M - m0), nr = min(32, N - n0);
 
@@ -1050,12 +1048,11 @@ def _dispatch_paired_swiglu(a8, a_scale, wg, wsg, bg, wu, wsu, bu, out_dtype):
     name = f"{_ACT_SUFFIX[out_dtype]}_{'n' if wsg.numel() > 1 else 't'}{'' if bg is None else 'b'}"
     args = (a8, wg, wu, out, a_scale, wsg, wsu, out if bg is None else bg, out if bu is None else bu, M, N, K)
     lib = _get_paired_lib(out_dtype)
-    full_m, full_n = M // 64, N // 64
-    if full_m and full_n:
-        getattr(lib, "i8mm_pswiglu_" + name)(*args, threads=(full_m * full_n * 128, 1, 1), group_size=(128, 1, 1))
-    edge = (-(-N // 64) if M % 64 else 0) + (full_m if N % 64 else 0)
-    if edge:
-        getattr(lib, "i8mm_pswiglue_" + name)(*args, threads=(edge * 128, 1, 1), group_size=(128, 1, 1))
+    tiles_m, full_n = -(-M // 64), N // 64   # M >= 64: see the callers
+    if full_n:
+        getattr(lib, "i8mm_pswiglu_" + name)(*args, threads=(tiles_m * full_n * 128, 1, 1), group_size=(128, 1, 1))
+    if N % 64:
+        getattr(lib, "i8mm_pswiglue_" + name)(*args, threads=(tiles_m * 128, 1, 1), group_size=(128, 1, 1))
     return out
 
 
@@ -1162,12 +1159,11 @@ def _int8_matmul(a8, a_scale, w8, w_scale, bias, out_dtype):
         getattr(slib, "i8_t32x64_" + name)(*args, threads=(tm * tn * 64, 1, 1), group_size=(64, 1, 1))
         return out
     lib = _get_lib(out_dtype)
-    full_m, full_n = M // 64, N // 128
-    if full_m and full_n:
-        getattr(lib, "i8mm_" + name)(*args, threads=(full_m * full_n * 128, 1, 1), group_size=(128, 1, 1))
-    edge = (-(-N // 128) if M % 64 else 0) + (full_m if N % 128 else 0)
-    if edge:
-        getattr(lib, "i8mme_" + name)(*args, threads=(edge * 128, 1, 1), group_size=(128, 1, 1))
+    tiles_m, full_n = -(-M // 64), N // 128   # M > 192 here
+    if full_n:
+        getattr(lib, "i8mm_" + name)(*args, threads=(tiles_m * full_n * 128, 1, 1), group_size=(128, 1, 1))
+    if N % 128:
+        getattr(lib, "i8mme_" + name)(*args, threads=(tiles_m * 128, 1, 1), group_size=(128, 1, 1))
     return out
 
 

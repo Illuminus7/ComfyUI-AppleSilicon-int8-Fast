@@ -1,5 +1,6 @@
 import pytest
 import torch
+import torch.nn.functional as F
 
 from conftest import requires_mps  # repo-provided marker (tests/conftest.py)
 
@@ -477,7 +478,7 @@ def _route_conv3d(monkeypatch, *, stock_fast, env=None, matmul2d=True):
 
 
 def test_conv3d_goes_to_stock_on_fast_torch(monkeypatch):
-    """torch >= 2.14's MPS conv3d beats im2col on every shape, so the default uses it."""
+    """torch >= 2.14's MPS conv3d beats im2col on 3x3x3 kernels, so the default uses it."""
     assert _route_conv3d(monkeypatch, stock_fast=True) == "stock"
 
 
@@ -492,12 +493,109 @@ def test_explicit_mode_forces_conv3d_im2col(monkeypatch, mode):
     assert _route_conv3d(monkeypatch, stock_fast=True, env=mode) == "im2col"
 
 
+@pytest.mark.parametrize("stock_fast", [True, False])
+def test_explicit_mode_keeps_the_chip_check(monkeypatch, stock_fast):
+    """M1-M4 compile the matmul2d shader and return garbage: the variable must not force it there."""
+    assert _route_conv3d(monkeypatch, stock_fast=stock_fast, env="3d", matmul2d=False) == "stock"
+
+
 def test_conv2d_routing_ignores_conv3d_version_gate(monkeypatch):
     """The torch-version gate is about conv3d only; an opted-in conv2d still uses im2col."""
     import _patches.conv_im2col_mps as cm
     monkeypatch.setenv("ASFP8_CONV_IM2COL", "2d")
+    from _patches import _caps
     monkeypatch.setattr(cm, "_STOCK_CONV3D_FAST", True)
-    assert cm._im2col_allowed(2) is True
+    for works in (True, False):
+        monkeypatch.setattr(_caps, "has_tensor_ops_matmul2d", lambda: works)
+        assert cm._im2col_allowed(2) is works
+
+
+FOLD_CASES = [   # kernel, stride, padding, batch
+    ((4, 3, 3), (2, 1, 1), (0, 1, 1), 1),      # ReCaVSR's two conditioning convs
+    ((4, 3, 3), (2, 2, 2), (0, 1, 1), 1),
+    ((3, 3, 3), (2, 1, 1), (0, 1, 1), 2),
+    ((5, 3, 3), (1, 1, 1), (2, 1, 1), 2),      # temporal padding
+    ((2, 2, 2), (2, 2, 2), 0, 1),
+    ((4, 4, 4), 2, 1, 1),                      # int stride and padding
+    ((3, 5, 1), (3, 1, 2), (1, 2, 0), 1),
+]
+
+
+@requires_mps
+@pytest.mark.parametrize("tile_bytes", [384 * 1024 ** 2, 1])   # 1: one output frame at a time
+@pytest.mark.parametrize("kernel,stride,padding,N", FOLD_CASES)
+def test_folded_conv3d_matches_reference(kernel, stride, padding, N, tile_bytes, monkeypatch):
+    import _patches.conv_im2col_mps as cm
+    monkeypatch.setattr(cm, "_TILE_BYTES", tile_bytes)
+    g = torch.Generator().manual_seed(5)
+    x = torch.randn(N, 12, 9, 14, 11, generator=g)
+    w = torch.randn(20, 12, *kernel, generator=g) * 0.1
+    for b in (torch.randn(20, generator=g), None):
+        ref = F.conv3d(x, w, b, stride, padding)
+        for dt, tol in ((torch.float32, 1e-5), (torch.bfloat16, 1e-2), (torch.float16, 2e-3)):
+            got = cm._folded_conv3d(x.to("mps", dt), w.to("mps", dt), None if b is None else b.to("mps", dt), stride, padding)
+            assert got.shape == ref.shape and got.dtype == dt
+            err = (got.float().cpu() - ref).norm() / ref.norm()
+            assert err < tol, (dt, float(err))
+
+
+@requires_mps
+@pytest.mark.parametrize("stock_fast,env,kernel,stride,want", [
+    (True, None, (4, 3, 3), (2, 1, 1), "folded"),
+    (True, None, (3, 3, 3), (2, 1, 1), "folded"),
+    (True, None, (3, 3, 3), (1, 2, 1), "folded"),
+    (True, None, (3, 1, 1), (3, 1, 1), "folded"),
+    (True, None, (3, 3, 1), (1, 1, 1), "folded"),
+    (True, None, (3, 1, 1), (1, 1, 1), "stock"),
+    (True, None, (3, 3, 3), (1, 1, 1), "stock"),      # the video VAEs' kernels stay on stock
+    (True, None, (3, 3, 3), (1, 2, 2), "stock"),
+    (True, None, (3, 3, 3), (2, 2, 2), "stock"),
+    (True, None, (3, 1, 1), (2, 1, 1), "stock"),
+    (True, "3d", (4, 3, 3), (2, 1, 1), "im2col"),     # explicit mode
+    (False, None, (4, 3, 3), (2, 1, 1), "im2col"),    # torch < 2.14
+])
+def test_slow_conv3d_kernels_are_folded(monkeypatch, stock_fast, env, kernel, stride, want):
+    import _patches.conv_im2col_mps as cm
+    from _patches import _caps
+    monkeypatch.delenv("ASFP8_CONV_IM2COL", raising=False)
+    if env:
+        monkeypatch.setenv("ASFP8_CONV_IM2COL", env)
+    monkeypatch.setattr(cm, "_STOCK_CONV3D_FAST", stock_fast)
+    monkeypatch.setattr(_caps, "has_tensor_ops_matmul2d", lambda: True)
+    monkeypatch.setattr(cm, "conv_im2col", lambda *a, **k: "im2col")
+    monkeypatch.setattr(cm, "_folded_conv3d", lambda *a, **k: "folded")
+    conv3 = cm._make_wrap(lambda *a, **k: "stock", 3)
+    x, w = torch.zeros(1, 4, 9, 8, 8, device="mps"), torch.zeros(4, 4, *kernel, device="mps")
+    assert conv3(x, w, None, stride, 0) == want
+
+
+@requires_mps
+@pytest.mark.parametrize("kw", [dict(groups=2), dict(dilation=(1, 2, 2)), dict(padding="same")])
+def test_folded_conv3d_leaves_other_calls_to_stock(monkeypatch, kw):
+    import _patches.conv_im2col_mps as cm
+    monkeypatch.delenv("ASFP8_CONV_IM2COL", raising=False)
+    monkeypatch.setattr(cm, "_STOCK_CONV3D_FAST", True)
+    monkeypatch.setattr(cm, "_folded_conv3d", lambda *a, **k: "folded")
+    conv3 = cm._make_wrap(lambda *a, **k: "stock", 3)
+    x = torch.zeros(1, 4, 9, 8, 8, device="mps")
+    w = torch.zeros(4, 4 // kw.get("groups", 1), 4, 3, 3, device="mps")
+    assert conv3(x, w, None, 1, **{"padding": 0, **kw}) == "stock"
+
+
+@requires_mps
+@pytest.mark.parametrize("tile_bytes", [384 * 1024 ** 2, 1])
+def test_folded_conv3d_keeps_gradients(monkeypatch, tile_bytes):
+    import _patches.conv_im2col_mps as cm
+    monkeypatch.setattr(cm, "_TILE_BYTES", tile_bytes)
+    g = torch.Generator().manual_seed(6)
+    x, w, b = torch.randn(1, 6, 8, 7, 7, generator=g), torch.randn(5, 6, 4, 3, 3, generator=g), torch.randn(5, generator=g)
+    grads = []
+    for dev, conv in (("cpu", F.conv3d), ("mps", cm._folded_conv3d)):
+        leaves = [t.detach().to(dev, copy=True).requires_grad_() for t in (x, w, b)]
+        conv(*leaves, (2, 1, 1), (0, 1, 1)).square().sum().backward()
+        grads.append([t.grad.cpu() for t in leaves])
+    for ref, got in zip(*grads):
+        assert (got - ref).norm() / ref.norm() < 1e-5
 
 
 def test_torch_at_least_parses_versions(monkeypatch):

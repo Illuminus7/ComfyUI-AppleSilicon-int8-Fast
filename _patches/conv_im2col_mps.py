@@ -5,11 +5,12 @@ lowered patch buffer stays under ASFP8_CONV_TILE_MB. conv3d is ON by default; co
 is not (stock conv2d is already at roofline). ASFP8_CONV_IM2COL=off kills it, =2d or
 =2d,3d opts conv2d in. Any compile/kernel/shape failure falls back to stock conv.
 
-With ASFP8_CONV_IM2COL unset, multi-frame conv3d goes to stock conv3d on torch >= 2.14,
-whose MPS conv3d is ~10x faster than 2.13's and beats im2col on every shape measured
-(Wan 2.1 VAE decode, 21 frames 480x832, M5 Max: 2.2 s vs 9 s with im2col; on torch 2.13
-im2col still wins, 9 s vs 16 s). Only measured on M5 Max. Setting the variable
-explicitly forces im2col.
+With ASFP8_CONV_IM2COL unset, multi-frame conv3d skips im2col on torch >= 2.14, whose MPS
+conv3d is ~10x faster than 2.13's for the 3x3x3 and 3x1x1 kernels video VAEs use (Wan 2.1
+VAE decode, 21 frames 480x832, M5 Max: 2.2 s vs 9 s with im2col; on torch 2.13 im2col still
+wins, 9 s vs 16 s). Every other kernel is still slow there, so those run as one conv2d with
+the time taps folded into channels (_folded_conv3d). Only measured on M5 Max. Setting the
+variable explicitly forces im2col, on chips that can run it.
 Calls that need autograd (grad enabled and an operand requiring grad) always go to
 stock: the Metal kernels' outputs have no grad_fn.
 """
@@ -499,14 +500,15 @@ def _torch_at_least(major, minor):
 
 
 # torch 2.14 made MPS conv3d ~10x faster in every dtype (Wan VAE 96ch 4x480x832 3x3x3 bf16:
-# 88 ms on 2.13, 9 ms on 2.14/2.15, im2col 67 ms), so stock beats im2col there
+# 88 ms on 2.13, 9 ms on 2.14/2.15, im2col 67 ms), so stock beats im2col there. Only for
+# some kernels: see _stock_conv3d_slow
 _STOCK_CONV3D_FAST = _torch_at_least(2, 14)
 
 
 def _im2col_allowed(rank=3):
-    if _env.get("ASFP8_CONV_IM2COL") is not None:
-        return True       # explicit mode: im2col even where stock is faster
-    if rank == 3 and _STOCK_CONV3D_FAST:
+    # an explicit mode uses im2col even where stock is faster, but never skips the chip
+    # check: M1-M4 compile the matmul2d shader and return garbage
+    if _env.get("ASFP8_CONV_IM2COL") is None and rank == 3 and _STOCK_CONV3D_FAST:
         return False
     from . import _caps
     return _caps.has_tensor_ops_matmul2d()
@@ -555,6 +557,58 @@ def _kt1_conv3d(x, weight, bias, stride, padding, dilation, groups):
     return y2.reshape(N, T_out, Cout, Hout, Wout).permute(0, 2, 1, 3, 4).contiguous()
 
 
+# (kernel, stride) pairs torch >= 2.14's MPS conv3d runs at full speed, 10-23 TMAC/s on M5 Max.
+# The 30 others measured, 2x1x1 to 5x5x5 and 4x8x8, were all slower than _folded_conv3d,
+# most of them at 2-3 TMAC/s. Video VAEs only use the fast ones.
+_STOCK_CONV3D_FAST_CASES = {
+    ((3, 3, 3), (1, 1, 1)), ((3, 3, 3), (1, 2, 2)), ((3, 3, 3), (2, 2, 2)),
+    ((3, 1, 1), (1, 1, 1)), ((3, 1, 1), (2, 1, 1)),
+}
+
+
+def _stock_conv3d_slow(kernel, stride):
+    # a time kernel of 1 has its own conv2d path above
+    return kernel[0] > 1 and (kernel, stride) not in _STOCK_CONV3D_FAST_CASES
+
+
+def _folded_conv3d(x, weight, bias, stride, padding):
+    """conv3d as one conv2d per output frame, its kt input frames stacked as channels. Same sums
+    as conv3d, and MPS conv2d runs them at full speed: 768>2048 ch 4x3x3 on 10x90x160 takes
+    113 ms, stock conv3d 1311, im2col 339 (M5 Max, bf16)."""
+    s, p = ((v,) * 3 if isinstance(v, int) else tuple(v) for v in (stride, padding))
+    conv2d = _orig_conv2d if _orig_conv2d is not None else F.conv2d
+    if p[0]:
+        x = F.pad(x, (0, 0, 0, 0, p[0], p[0]))
+    N, Cin, _, H, W = x.shape
+    Cout, _, kt, kh, kw = weight.shape
+    w2 = weight.reshape(Cout, Cin * kt, kh, kw).contiguous()
+    taps = x.unfold(2, kt, s[0])                # [N, Cin, Tout, H, W, kt], a view of x
+    Tout = taps.shape[2]
+    # stacking repeats the input kt times, so go a few frames at a time under the tile cap
+    step = max(1, _TILE_BYTES // (N * Cin * kt * H * W * x.element_size()))
+    out = None
+    for t in range(0, Tout, step):
+        part = taps[:, :, t:t + step]
+        n = part.shape[2]
+        y = conv2d(part.permute(0, 2, 1, 5, 3, 4).reshape(N * n, Cin * kt, H, W), w2, bias, s[1:], p[1:])
+        y = y.reshape(N, n, *y.shape[1:]).transpose(1, 2)
+        if n == Tout:
+            return y.contiguous()
+        if out is None:
+            out = y.new_empty(N, Cout, Tout, *y.shape[-2:])
+        out[:, :, t:t + n] = y
+    return out
+
+
+def _use_folded_conv3d(x, weight, stride, padding, dilation, groups):
+    if not (_STOCK_CONV3D_FAST and x.device.type == "mps" and x.dim() == 5 and weight.dim() == 5
+            and groups == 1 and not isinstance(padding, str) and x.dtype in _DT):
+        return False
+    s, p, d = ((v,) * 3 if isinstance(v, int) else tuple(v) for v in (stride, padding, dilation))
+    return (d == (1, 1, 1) and x.shape[2] + 2 * p[0] >= weight.shape[2]
+            and _stock_conv3d_slow(tuple(weight.shape[2:]), s))
+
+
 def _make_wrap(orig, rank):
     """Module-level so fallback tests can build the wrapper closure without MPS/install()."""
     def conv(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
@@ -570,6 +624,8 @@ def _make_wrap(orig, rank):
             if (weight.dim() - 2 == rank and _im2col_allowed(rank)
                     and _supported(x, weight, dilation, groups, x.dtype)):
                 return conv_im2col(x, weight, bias, stride, padding, dilation, groups)
+            if rank == 3 and _use_folded_conv3d(x, weight, stride, padding, dilation, groups):
+                return _folded_conv3d(x, weight, bias, stride, padding)
         except Exception as e:
             print(f"{TAG} conv{rank}d fell back ({e!r})")
         return orig(x, weight, bias, stride, padding, dilation, groups)
@@ -597,4 +653,4 @@ def install():
                and _env.get("ASFP8_CONV_IM2COL") is None)
     print(f"{TAG} conv im2col+matmul2d active on MPS (ranks={sorted(_installed_ranks)}, "
           f"tile={_TILE_BYTES // 1024**2}MB"
-          + (f"; multi-frame conv3d uses stock, faster on torch {torch.__version__})." if stock3d else ")."))
+          + (f"; multi-frame conv3d skips im2col, faster on torch {torch.__version__})." if stock3d else ")."))

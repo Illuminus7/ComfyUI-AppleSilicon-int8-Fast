@@ -263,6 +263,23 @@ def test_register_softmax_attention_kernels_match_softmax(Lq, Lk):
 
 
 @requires_mps
+@pytest.mark.parametrize("D", [32, 64, 128, 256])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_attention_kernels_are_right_on_every_call(D, dtype):
+    """The same large input 40 times: the D=64 kernel used to clear its "rescale" flag before the
+    barrier that orders it, so about half of such calls had a few rows off by a large factor
+    (stray blocks in videos decoded with the MiniMax H3 VAE)."""
+    assert A._verify(D)
+    g = torch.Generator().manual_seed(1)
+    H = 2048 // D
+    q, k, v = (torch.randn(4, H, 1797, D, generator=g).to("mps", dtype) for _ in range(3))
+    q, k = q * 2, k * 2   # peaked scores: the running maximum moves often
+    ref = _attn_ref(q, k, v)
+    errs = torch.stack([(A._flash_bf16(q, k, v, D ** -0.5).float() - ref).abs().amax() for _ in range(40)])
+    assert errs.max().item() < 0.05 * ref.abs().max().item()
+
+
+@requires_mps
 def test_parallel_k_mean_matches_torch():
     """The 2-stage k-mean the int8 kernel centres K with (used from Lk >= 256)."""
     assert A._verify_i8(128)

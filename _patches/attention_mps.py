@@ -603,8 +603,8 @@ inline void attn_regs_d64(device T* Q, device T* K, device T* V, device T* O,
       red[sg_col * BQ + r0] = bm0; red[sg_col * BQ + r1] = bm1;
       red[sg_col * BQ + r2] = bm2; red[sg_col * BQ + r3] = bm3;
     }
-    if (tid == 0) any_mv[(it + 1) & 1] = 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) any_mv[(it + 1) & 1] = 0;   // last read in the previous block: clear it only after this barrier
 
     bm0 = max(max(red[r0], red[BQ + r0]), max(red[2*BQ + r0], red[3*BQ + r0]));
     bm1 = max(max(red[r1], red[BQ + r1]), max(red[2*BQ + r1], red[3*BQ + r1]));
@@ -684,8 +684,8 @@ inline void attn_regs_d64(device T* Q, device T* K, device T* V, device T* O,
       red[sg_col * BQ + r0] = bm0; red[sg_col * BQ + r1] = bm1;
       red[sg_col * BQ + r2] = bm2; red[sg_col * BQ + r3] = bm3;
     }
-    if (tid == 0) any_mv[(it + 1) & 1] = 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) any_mv[(it + 1) & 1] = 0;   // last read in the previous block: clear it only after this barrier
 
     bm0 = max(max(red[r0], red[BQ + r0]), max(red[2*BQ + r0], red[3*BQ + r0]));
     bm1 = max(max(red[r1], red[BQ + r1]), max(red[2*BQ + r1], red[3*BQ + r1]));

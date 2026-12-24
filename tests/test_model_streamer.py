@@ -1613,3 +1613,116 @@ def test_streaming_load_frees_only_what_it_needs(monkeypatch):
         finally:
             mm.unload_all_models()
             engine.shutdown()
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires MPS")
+@pytest.mark.parametrize("tied", [False, True])
+def test_text_generation_keeps_the_directly_read_weights_in_memory(tmp_path, tied):
+    """Text generation reads the output head (or the embedding table that doubles as one) without
+    calling its module, so no hook can stream it in: it was still a meta tensor and ComfyUI raised
+    "Cannot copy out of meta tensor". Encoding keeps streaming everything, as before."""
+    _import_comfy()
+    import comfy.ops
+    from _patches.model_streamer import disk_io, streamer
+
+    device, dtype = torch.device("mps"), torch.bfloat16
+    vocab, dim = 9000, 512
+    ops = comfy.ops.manual_cast
+
+    class _Body(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = ops.Embedding(vocab, dim, dtype=dtype)
+            self.layers = nn.ModuleList([ops.Linear(dim, dim, dtype=dtype) for _ in range(3)])
+            if not tied:
+                self.lm_head = ops.Linear(dim, vocab, bias=False, dtype=dtype)
+
+        def get_dynamic_vram__units(self):   # ComfyUI lists the head as a unit of its own
+            return ([] if tied else [[self.lm_head]]) + list(self.layers), []
+
+    class _TextEncoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _Body()
+
+        def get_dynamic_vram__units(self):
+            return self.model.get_dynamic_vram__units()
+
+        def forward(self, ids):
+            x = self.model.embed_tokens(ids)
+            for layer in self.model.layers:
+                x = x + layer(x)
+            return x
+
+        def logits(self, x):
+            head = self.model.embed_tokens if tied else self.model.lm_head
+            return torch.nn.functional.linear(x[:, -1:], head.weight.to(x))
+
+    torch.manual_seed(3)
+    ref = _TextEncoder().requires_grad_(False)
+    for p in ref.parameters():
+        p.normal_(std=0.02)
+    path = str(tmp_path / "te.safetensors")
+    _write_safetensors(path, {k: v.cpu() for k, v in ref.state_dict().items()})
+    ref = ref.to(device)
+    ids = torch.tensor([[1, 5, 8999, 42]], device=device)
+
+    model = _TextEncoder()
+    pool = disk_io.DirectFilePool(nocache=True)
+    sd, _, _ = disk_io.load_meta_state_dict(path, file_pool=pool, small_tensor_max_bytes=64 * 1024)
+    slices = streamer.snapshot_disk_slices(sd)
+    model.load_state_dict(sd, strict=True, assign=True)
+    cfg = streamer.StreamConfig(role="clip", resident_cache_gb=0.0, unload_other_models=False)
+    engine = streamer.StreamingEngine(model, streamer.collect_disk_bindings(model, slices, key_prefix=""), pool, cfg,
+                                      default_compute_dtype=dtype)
+    head = model.model.embed_tokens if tied else model.model.lm_head
+    try:
+        with torch.inference_mode():
+            engine.activate(device=device)
+            assert not engine._resident_groups and head.weight.is_meta     # encoding: everything streams
+            assert torch.equal(model(ids), ref(ids)) and not engine.needs_generation_rearm
+            with engine.generation():
+                assert engine.needs_generation_rearm
+                engine.activate(device=device)
+                assert not engine.needs_generation_rearm and engine._resident_groups
+                assert torch.equal(model.logits(model(ids)), ref.logits(ref(ids)))
+                engine._demote_resident_groups(10 ** 12)                    # memory pressure: only the layers may go
+                assert head.weight.device.type == "mps"
+                assert torch.equal(model.logits(model(ids)), ref.logits(ref(ids)))
+            assert not engine.needs_generation_rearm
+            engine.deactivate()
+            assert head.weight.is_meta and not engine._direct_resident
+            engine.activate(device=device)
+            assert not engine._resident_groups and torch.equal(model(ids), ref(ids))
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires MPS")
+def test_clip_generate_tells_the_streaming_engine(monkeypatch):
+    _import_comfy()
+    import comfy.sd
+    from _patches.model_streamer import loaders, streamer
+
+    seen = []
+
+    class _Clip:
+        def generate(self, tokens, max_length=1):
+            engine = getattr(self.patcher, "stream_engine", None)
+            seen.append((tokens, max_length, getattr(engine, "generating", None)))
+            return "ids"
+
+    monkeypatch.setattr(comfy.sd, "CLIP", _Clip)
+    loaders._hook_clip_generate()
+    hooked = _Clip.generate
+    loaders._hook_clip_generate()
+    assert _Clip.generate is hooked                                        # once
+    engine = object.__new__(streamer.StreamingEngine)
+    engine.generating = False
+    engine.shutdown = lambda: None
+    clip = _Clip()
+    clip.patcher = types.SimpleNamespace(stream_engine=engine)
+    assert clip.generate("a", max_length=5) == "ids" and not engine.generating
+    clip.patcher = types.SimpleNamespace()                                       # a normally loaded encoder
+    clip.generate("b")
+    assert seen == [("a", 5, True), ("b", 1, None)]

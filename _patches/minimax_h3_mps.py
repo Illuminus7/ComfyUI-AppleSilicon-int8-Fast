@@ -14,6 +14,7 @@ import sys
 
 import torch
 
+from ._common import training
 from .int8_linear_kernel_mps import (
     ROWQ_MSL,
     _int8_linear_from_q,
@@ -323,7 +324,7 @@ def _rms_rope_split_half_(q, k, freqs_cis, q_scale, k_scale=None, epsilon=1e-6, 
     """comfy_kitchen.rms_rope_split_half_ on MPS: q/k [B, S, H, D] strided views (e.g. of a qkv buffer)."""
     k_scale = q_scale if k_scale is None else k_scale
     rot = rot_dim or q.shape[-1]
-    if not (_rope_eligible(q, k, freqs_cis, q_scale, k_scale, rot) and _ready()):
+    if training(q, k, q_scale, k_scale) or not (_rope_eligible(q, k, freqs_cis, q_scale, k_scale, rot) and _ready()):
         return _orig["rms_rope_split_half_"](q, k, freqs_cis, q_scale, k_scale, epsilon=epsilon, rot_dim=rot_dim)
     B, S, H, D = q.shape
     rows = B * S * H
@@ -341,7 +342,7 @@ def _mod_scale_shift(h, shift, scale, segments):
     D = h.shape[-1]
     if not (h.device.type == "mps" and h.dtype in _SUFFIX and h.is_contiguous() and D % 4 == 0
             and h.numel() > 0 and scale.dim() == 2 and shift.dim() == 2
-            and scale.shape[-1] == D and shift.shape[-1] == D and _ready()):
+            and scale.shape[-1] == D and shift.shape[-1] == D and not training(h, shift, scale) and _ready()):
         return _orig["_mod_scale_shift"](h, shift, scale, segments)
     # the tables are a few rows (timesteps x modalities): one fp32 copy per call, sliced per segment
     sc = scale.to(device=h.device, dtype=torch.float32).contiguous()
@@ -373,7 +374,7 @@ def _mod_gate(x, gate, other, segments):
             and x.dtype in _SUFFIX and other.dtype == x.dtype
             and x.shape == other.shape and x.is_contiguous() and other.is_contiguous()
             and D % 4 == 0 and x.numel() > 0 and gate.dim() == 2 and gate.shape[-1] == D
-            and _ready()):
+            and not training(x, gate, other) and _ready()):
         return _orig["_mod_gate"](x, gate, other, segments)
     g = gate.to(device=x.device, dtype=torch.float32).contiguous()
     xr = x.view(-1, D)
@@ -558,6 +559,8 @@ def _mlp_forward(self, x):
     """fc2(swiglu(fc1(x))) with the swiglu shader quantizing for fc2 when that runs the int8
     kernel; otherwise the stock linear_input_act."""
     import comfy.ops
+    if training(x):
+        return _orig["MLP"](self, x)
     h = self.fc1(x)
     F = h.shape[-1] // 2
     if (h.shape[-1] % 2 == 0 and h.device.type == "mps" and h.dtype in _SUFFIX and h.is_contiguous()
@@ -581,7 +584,8 @@ def _mlp_forward(self, x):
 
 def _swiglu(x):
     F = x.shape[-1] // 2
-    if not (x.device.type == "mps" and x.dtype in _SUFFIX and x.is_contiguous() and F % 4 == 0 and _ready()):
+    if not (x.device.type == "mps" and x.dtype in _SUFFIX and x.is_contiguous() and F % 4 == 0
+            and not training(x) and _ready()):
         return _orig["swiglu"](x)
     out = torch.empty(*x.shape[:-1], F, device=x.device, dtype=x.dtype)
     _fn("swiglu", x.dtype)(x, out, F, threads=(out.numel() // 4, 1, 1))

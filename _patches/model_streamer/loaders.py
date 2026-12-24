@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import dataclasses
+import functools
 import logging
 import threading
 
@@ -304,6 +305,24 @@ def load_streaming_diffusion_model(
     return patcher
 
 
+def _hook_clip_generate() -> None:
+    """Tell a streamed text encoder when it generates text (see StreamingEngine.generation)."""
+    stock = getattr(comfy.sd.CLIP, "generate", None)
+    if stock is None or getattr(stock, "_asfp8_streamer", False):
+        return
+
+    @functools.wraps(stock)
+    def generate(self, *args, **kwargs):
+        engine = getattr(getattr(self, "patcher", None), "stream_engine", None)
+        if engine is None:
+            return stock(self, *args, **kwargs)
+        with engine.generation():
+            return stock(self, *args, **kwargs)
+
+    generate._asfp8_streamer = True
+    comfy.sd.CLIP.generate = generate
+
+
 def _build_streaming_clip(
     target,
     load_device: torch.device,
@@ -316,6 +335,7 @@ def _build_streaming_clip(
     full_model: bool = False,
 ) -> comfy.sd.CLIP:
     config = _with_role(config, "clip")
+    _hook_clip_generate()
     tokenizer_data = tokenizer_data or {}
     model_options = model_options or {}
     offload_device = torch.device("cpu")

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import collections
 from concurrent.futures import Future, ThreadPoolExecutor
+import contextlib
 import dataclasses
 from dataclasses import dataclass, field
 import logging
@@ -158,6 +159,7 @@ class StreamGroup:
     is_resident: bool = False
     resident_tensors: list[torch.Tensor] = field(default_factory=list)
     has_patches: bool = False
+    pinned: bool = False  # read without a forward call: may not go back to SSD while armed
 
 
 def _set_mixed_precision_device(root_module: nn.Module, target_device) -> dict[nn.Module, object]:
@@ -508,8 +510,11 @@ class StreamingEngine:
         self._wrapped_embeddings: list[tuple[nn.Module, object]] = []
         self._resident_groups: list[StreamGroup] = []
         self._core_resident_active = False
+        self._direct_resident: list[DiskParamBinding] = []
         self._is_active = False
         self._reactivating = False
+        self.generating = False
+        self._armed_for_generation = False
         self._last_patcher_ref: weakref.ref | None = None
         self._small_cpu_backups: list[tuple[nn.Module, str, bool, torch.Tensor]] = []
         self._active_stack: list[tuple[StreamGroup, int]] = []
@@ -522,6 +527,34 @@ class StreamingEngine:
         self._stats_io_seconds = 0.0
 
         self._discover_groups()
+
+    @contextlib.contextmanager
+    def generation(self):
+        """Around CLIP.generate(). Encoding a prompt is one pass, so a streamed text encoder keeps
+        nothing in memory by default; generating text is one pass per token. While it lasts, keep
+        what fits, as for a diffusion model, and always the weights read without a forward call."""
+        prev, self.generating = self.generating, True
+        try:
+            yield
+        finally:
+            self.generating = prev
+
+    @property
+    def needs_generation_rearm(self) -> bool:
+        return self.generating and not self._armed_for_generation
+
+    def _resident_gb(self) -> float:
+        gb = self.config.resident_cache_gb
+        return -1.0 if self.generating and gb == 0.0 else gb
+
+    def _direct_read_ids(self) -> set[int]:
+        """Weights text generation reads straight from the module, so that no forward hook can stream
+        them in: each encoder's lm_head, or its embedding table when that doubles as the head."""
+        heads = [b for b in self.bindings if b.full_key.endswith("lm_head.weight")]
+        with_head = {b.full_key.split(".", 1)[0] for b in heads}
+        tied = [b for b in self.bindings
+                if b.full_key.endswith("embed_tokens.weight") and b.full_key.split(".", 1)[0] not in with_head]
+        return {id(b) for b in heads + tied}
 
     def _discover_groups(self) -> None:
         bindings_by_module: dict[nn.Module, list[DiskParamBinding]] = collections.defaultdict(list)
@@ -1286,9 +1319,13 @@ class StreamingEngine:
     def _demote_resident_groups(self, target_bytes: int) -> int:
         freed = 0
         demoted = 0
+        pinned: list[StreamGroup] = []
         while freed < target_bytes and self._resident_groups:
             grp = self._resident_groups.pop()
             if not grp.is_resident:
+                continue
+            if grp.pinned:
+                pinned.append(grp)
                 continue
             grp.is_resident = False
             grp.resident_tensors.clear()
@@ -1302,6 +1339,7 @@ class StreamingEngine:
                 self._attach_streamed_lora_hooks_for_group(grp, self._device)
             freed += grp.device_bytes
             demoted += 1
+        self._resident_groups.extend(reversed(pinned))
         if demoted > 0:
             if self._device is not None:
                 empty_device_cache(self._device)
@@ -1355,9 +1393,14 @@ class StreamingEngine:
                 )
             return pinned
 
-    def _install_row_gather_embeddings(self, device: torch.device) -> None:
+    def _install_row_gather_embeddings(self, device: torch.device, direct: set[int] = frozenset()) -> None:
         for binding in self.row_gather_embeddings:
             mod = binding.module
+            if id(binding) in direct:
+                self._plan_binding(binding, device)
+                binding.bind_tensor(self._materialize_binding_standalone(binding, device))
+                self._direct_resident.append(binding)
+                continue
             if binding.full_key in self._patches:
                 tensor = self._materialize_binding_standalone(binding, device)
                 binding.bind_tensor(tensor)
@@ -1556,6 +1599,7 @@ class StreamingEngine:
 
     def resident_bytes(self) -> int:
         total = sum(g.device_bytes for g in self._resident_groups if g.is_resident)
+        total += sum(b.device_bytes for b in self._direct_resident)
         if self._core_resident_active:
             total += sum(b.device_bytes for b in self.core_resident_bindings)
         return total
@@ -1573,7 +1617,7 @@ class StreamingEngine:
         With this much free the model loads exactly as it would with every other model unloaded.
         """
         model = max(self.total_disk_bytes(), sum(g.device_bytes for g in self.all_groups))
-        cap = self.config.resident_cache_gb
+        cap = self._resident_gb()
         resident = model if cap is None or cap < 0 else min(model, int(cap * (1024 ** 3)))
         arena = 0
         if resident < model:
@@ -1630,7 +1674,9 @@ class StreamingEngine:
             self._core_resident_active = True
 
             # 3. Install row-gathering Embedding hooks for giant embedding tables.
-            self._install_row_gather_embeddings(device)
+            direct = self._direct_read_ids() if self.generating else frozenset()
+            self._install_row_gather_embeddings(device, direct)
+            core_bytes += sum(b.device_bytes for b in self._direct_resident)
 
             # 4. Plan Unified RAM usage & free-headroom from (model + LoRA + system RAM).
             vm = psutil.virtual_memory()
@@ -1663,7 +1709,7 @@ class StreamingEngine:
                 mps_allocator_limit=mps_alloc_limit,
                 arena_bytes=arena_est,
                 role=self.config.role,
-                requested_resident_gb=self.config.resident_cache_gb,
+                requested_resident_gb=self._resident_gb(),
                 min_free_override_gb=self.config.min_free_ram_gb,
                 stream_threshold_gb=self.config.stream_threshold_gb,
                 mps_slots_override=slots_override,
@@ -1698,8 +1744,9 @@ class StreamingEngine:
                             force_promote = True
                             break
 
+                grp.pinned = any(id(b) in direct for b in grp.bindings)
                 can_pin = False
-                if force_promote:
+                if force_promote or grp.pinned:
                     can_pin = True
                 elif grp.device_bytes > 0 and grp.device_bytes <= remaining:
                     live_room = self._guard.safe_resident_budget_bytes(-1.0, arena_reserve)
@@ -1801,6 +1848,7 @@ class StreamingEngine:
                 len(self._lora_hooks),
             )
             self._is_active = True
+            self._armed_for_generation = self.generating
             return self.live_working_set_bytes()
 
     @property
@@ -1896,9 +1944,14 @@ class StreamingEngine:
         """Restore all disk-backed weights to zero-byte meta tensors and release MPS buffers."""
         with self._lock:
             self._is_active = False
+            self._armed_for_generation = False
             self._cancel_pending_prefetch()
             self._release_active_stack()
             self._remove_hooks()
+
+            for b in self._direct_resident:
+                b.restore_meta()
+            self._direct_resident.clear()
 
             for grp in self._resident_groups:
                 grp.is_resident = False
@@ -2169,6 +2222,7 @@ class StreamingModelPatcher(comfy.model_patcher.ModelPatcher):
                 or self.model.device != device_to
                 or self.model.current_weight_patches_uuid != self.patches_uuid
                 or force_patch_weights
+                or self.stream_engine.needs_generation_rearm
             )
             if not needs_reload:
                 self.patch_model(load_weights=False)

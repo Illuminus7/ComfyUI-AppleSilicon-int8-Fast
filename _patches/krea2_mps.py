@@ -23,6 +23,7 @@ import sys
 import torch
 
 from . import _text_once
+from ._common import training
 from .int8_linear_kernel_mps import (
     ROWQ_MSL,
     _int8_linear_from_q,
@@ -895,7 +896,7 @@ def _q_ok():
 
 def _fast(x):
     from . import _caps
-    if not (x.device.type == "mps" and x.dtype in _SUFFIX and x.shape[-1] % 4 == 0):
+    if not (x.device.type == "mps" and x.dtype in _SUFFIX and x.shape[-1] % 4 == 0) or training(x):
         return False
     r = _caps._kernel_ready.get("krea2")
     if r is True:

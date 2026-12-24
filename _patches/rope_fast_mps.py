@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import torch
 
+from ._common import training
+
 TAG = "[AppleSilicon-int8-Fast/rope-fast]"
 
 _MSL_BASE = r"""
@@ -464,7 +466,7 @@ def _rope_fused(name, x, freqs_cis, split, inplace=False):
         _check_inplace(x, readonly=(freqs_cis,))
     if (x.device.type != "mps" or x.dtype not in _MSL_T
             or freqs_cis.device != x.device or x.numel() == 0 or x.dim() != 4
-            or (inplace and x.stride(-1) != 1)):
+            or (inplace and x.stride(-1) != 1) or training(x)):
         return _fallback1(name, x, freqs_cis)
     try:
         B, H, L, D = x.shape
@@ -493,7 +495,7 @@ def _rope_fused_pair(pair_name, single_name, xq, xk, freqs_cis, split, inplace=F
             and xq.dtype in _MSL_T and xk.dtype == xq.dtype
             and xq.dim() == 4 and xk.dim() == 4 and xq.numel() > 0 and xk.numel() > 0
             and xq.shape[0] == xk.shape[0] and xq.shape[2] == xk.shape[2] and xq.shape[3] == xk.shape[3]
-            and xq.shape[3] % 2 == 0
+            and xq.shape[3] % 2 == 0 and not training(xq, xk)
             and (not inplace or (xq.stride(-1) == 1 and xk.stride(-1) == 1))):
         B, Hq, L, D = xq.shape
         halfD = D // 2
@@ -606,7 +608,7 @@ def _rms_rope1_fused(name, x, freqs_cis, scale, epsilon=1e-6, *, split=0, inplac
     if inplace:
         _check_inplace(x, readonly=(freqs_cis,) if scale is None else (freqs_cis, scale))
     if (x.device.type != "mps" or x.dtype not in _MSL_T or freqs_cis.device != x.device
-            or x.numel() == 0 or (inplace and x.stride(-1) != 1)):
+            or x.numel() == 0 or (inplace and x.stride(-1) != 1) or training(x, scale)):
         _record(name, "fallback", x.shape)
         return _orig[name](x, freqs_cis, scale, epsilon=epsilon)
     try:
@@ -676,7 +678,7 @@ def _rms_rope_pair_fused(name, q, k, freqs_cis, q_scale, k_scale=None, epsilon=1
         return _orig[name](q, k, freqs_cis, q_scale, k_scale, epsilon=epsilon)
 
     if (q.device.type != "mps" or k.device != q.device or freqs_cis.device != q.device
-            or q.dtype not in _MSL_T or k.dtype != q.dtype
+            or training(q, k, q_scale, ks) or q.dtype not in _MSL_T or k.dtype != q.dtype
             or q.numel() == 0 or k.numel() == 0 or q.dim() != 4 or k.dim() != 4
             or q.shape[0] != k.shape[0] or q.shape[3] != k.shape[3]
             or (inplace and (q.stride(-1) != 1 or k.stride(-1) != 1))):

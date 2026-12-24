@@ -14,6 +14,8 @@ import sys
 
 import torch
 
+from ._common import training
+
 TAG = "[AppleSilicon-int8-Fast/attention]"
 
 _installed = False
@@ -2394,7 +2396,7 @@ def _eligible(q, k, v):
             and D % 16 == 0 and 16 <= D <= 256 and k.shape[-1] == D and v.shape[-1] == D
             and q.stride(-1) == 1 and k.stride(-1) == 1 and v.stride(-1) == 1
             and q.shape[0] == k.shape[0] == v.shape[0] and k.shape[1] == v.shape[1] and k.shape[2] == v.shape[2]
-            and q.shape[1] % k.shape[1] == 0
+            and q.shape[1] % k.shape[1] == 0 and not training(q, k, v)
             and _cap_ready(f"attention_d{D}", lambda: _verify(D)))
 
 

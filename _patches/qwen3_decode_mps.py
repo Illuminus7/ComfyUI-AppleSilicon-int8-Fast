@@ -24,7 +24,7 @@ Metal kernels using a ~88 KB reusable scratch workspace and 16-byte uint4 GEMV l
 Prefill (seq_len > 1), masked/batched calls, BF16/FP8/LoRA-bypass layers, FixedKV, sliding
 window, non-SwiGLU MLPs, and training fall straight through to stock TransformerBlock.
 
-The per-token logits (BaseQwen3.logits / BaseGenerate.logits) of an INT8 TensorWise vocabulary
+The per-token logits (BaseQwen3.logits / BaseGenerate.logits, from ComfyUI 0.50 BaseGenerate._logits) of an INT8 TensorWise vocabulary
 projection, such as Qwen3-VL-4B's tied embedding table, read the INT8 weights directly in one
 GEMV instead of dequantizing the whole [vocab, D] table to BF16 every token (about 2x faster
 generation for Qwen3-VL-4B when MLX is off). Products are exact INT8 x FP32 summed in FP32, so
@@ -1097,6 +1097,15 @@ def _gen_logits(self, x):
     return _orig["gen_logits"](self, x)
 
 
+def _gen_logits_split(self, input):
+    """BaseGenerate._logits (ComfyUI 0.50+), which logits() calls with the last token and speculative
+    decoding with several. Hooked here and not at logits(), so that an override that scales the result
+    (Muse-Glimmer) still applies."""
+    if input.shape[1] != 1:
+        return _orig["gen_logits"](self, input)
+    return _gen_logits(self, input)
+
+
 def install():
     global _installed
     if _installed or sys.platform != "darwin":
@@ -1123,7 +1132,13 @@ def install():
         _orig["qwen3_logits"] = lm.BaseQwen3.logits
         lm.BaseQwen3.logits = _qwen3_logits
         logits_hooked = True
-    if logits_on and hasattr(lm, "BaseGenerate") and _upstream.allow("comfy.text_encoders.llama:BaseGenerate.logits", lm.BaseGenerate.logits, TAG):
+    if logits_on and hasattr(lm, "BaseGenerate") and hasattr(lm.BaseGenerate, "_logits"):
+        if (_upstream.allow("comfy.text_encoders.llama:BaseGenerate._logits", lm.BaseGenerate._logits, TAG)
+                and _upstream.allow("comfy.text_encoders.llama:BaseGenerate.logits", lm.BaseGenerate.logits, TAG)):
+            _orig["gen_logits"] = lm.BaseGenerate._logits
+            lm.BaseGenerate._logits = _gen_logits_split
+            logits_hooked = True
+    elif logits_on and hasattr(lm, "BaseGenerate") and _upstream.allow("comfy.text_encoders.llama:BaseGenerate.logits", lm.BaseGenerate.logits, TAG):
         _orig["gen_logits"] = lm.BaseGenerate.logits
         lm.BaseGenerate.logits = _gen_logits
         logits_hooked = True

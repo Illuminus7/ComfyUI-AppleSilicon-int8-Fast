@@ -281,6 +281,60 @@ def test_logits_routing(Q, monkeypatch):
     assert Q._qwen3_logits(tied, None) == "stock-qwen3" and Q._gen_logits(untied, None) == "stock-gen"
 
 
+def _reinstall(Q, lm, monkeypatch):
+    """Run install() over the unpatched functions, and put everything back after the test."""
+    for cls, name, key in ((lm.BaseQwen3, "logits", "qwen3_logits"), (lm.BaseGenerate, "logits", "gen_logits"),
+                           (lm.BaseGenerate, "_logits", "gen_logits"), (lm.TransformerBlock, "forward", "block")):
+        if not hasattr(cls, name):
+            continue
+        fn = getattr(cls, name)
+        monkeypatch.setattr(cls, name, Q._orig[key] if fn.__module__ == Q.__name__ else fn)
+    for key in ("qwen3_logits", "gen_logits"):
+        monkeypatch.setitem(Q._orig, key, None)
+    monkeypatch.setattr(Q, "_installed", False)
+    Q.install()
+
+
+@requires_mps
+def test_an_override_of__logits_still_applies(Q, monkeypatch):
+    """ComfyUI 0.50: BaseGenerate.logits calls _logits, which Muse-Glimmer overrides to scale and softcap."""
+    import comfy.text_encoders.llama as lm
+    if not hasattr(lm.BaseGenerate, "_logits"):
+        pytest.skip("ComfyUI before 0.50")
+    assert Q._logits_ready()
+    _reinstall(Q, lm, monkeypatch)
+    used = []
+    kernel = Q._dispatch_w8a32_logits
+    monkeypatch.setattr(Q, "_dispatch_w8a32_logits", lambda *a: used.append(1) or kernel(*a))
+    head = _vocab_module(comfy_cast_weights=False)
+
+    class Capped(lm.BaseGenerate):
+        model = SimpleNamespace(lm_head=head)
+
+        def _logits(self, input):
+            return torch.tanh(super()._logits(input) * 0.2 / 20.0) * 20.0
+
+    x = torch.randn(1, 5, 512, device="mps", dtype=torch.bfloat16)
+    full = torch.nn.functional.linear(x, head.weight.dequantize().to(x.dtype))
+    ref = torch.tanh(full * 0.2 / 20.0) * 20.0
+    one = Capped().logits(x)
+    assert used == [1] and one.shape == (1, 1, 1037) and _err(one, ref[:, -1:]) < 1e-2
+    # speculative decoding asks for several rows at once: all of them, from ComfyUI's own code
+    monkeypatch.setitem(Q._orig, "gen_logits", lambda self, i: torch.nn.functional.linear(i, head.weight.dequantize().to(i.dtype)))
+    several = Capped()._logits(x)
+    assert used == [1] and several.shape == (1, 5, 1037) and _err(several, ref) < 1e-6
+
+
+def test_comfyui_without__logits_keeps_the_logits_hook(Q, monkeypatch):
+    import comfy.text_encoders.llama as lm
+    from _patches import _upstream
+    if hasattr(lm.BaseGenerate, "_logits"):
+        monkeypatch.delattr(lm.BaseGenerate, "_logits")
+    monkeypatch.setattr(_upstream, "allow", lambda *a: True)
+    _reinstall(Q, lm, monkeypatch)
+    assert lm.BaseGenerate.logits is Q._gen_logits and not hasattr(lm.BaseGenerate, "_logits")
+
+
 def test_logits_switch_off_keeps_stock(Q, monkeypatch):
     import comfy.text_encoders.llama as lm
     monkeypatch.setenv("ASFP8_INT8_LOGITS", "off")

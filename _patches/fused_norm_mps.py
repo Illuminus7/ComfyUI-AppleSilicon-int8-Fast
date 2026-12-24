@@ -13,6 +13,8 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from ._common import training
+
 TAG = "[AppleSilicon-int8-Fast/fused-norm]"
 
 _MSL = r"""
@@ -413,7 +415,7 @@ _installed = False
 
 def _rms_norm(input, normalized_shape, weight=None, eps=None):
     global _last_backend
-    if input.device.type != "mps" or input.dtype not in _MSL_T:
+    if input.device.type != "mps" or input.dtype not in _MSL_T or training(input, weight):
         _last_backend = "fallback"   # so a stale "kernel" can't false-positive the spy
         return _orig_rms_norm(input, normalized_shape, weight, eps)
     # reduce over ALL normalized dims, so flatten the last len(normalized_shape) of them
@@ -437,7 +439,7 @@ def _rms_adaln(x, scale, shift, eps=1e-6):
     """comfy_kitchen.rms_adaln (rmsnorm(x) * (1 + scale) + shift) in one pass: its eager
     MPS fallback is four. Modulation rows must be per-token or per-batch."""
     per_batch = (x.shape[0],) + (1,) * (x.dim() - 2) + (x.shape[-1],)
-    if (x.device.type == "mps" and x.dtype in _MSL_T and x.dim() >= 2
+    if (x.device.type == "mps" and x.dtype in _MSL_T and x.dim() >= 2 and not training(x, scale, shift)
             and all(t.device == x.device and t.dtype == x.dtype and t.shape in (x.shape, per_batch) for t in (scale, shift))):
         return fused_rmsnorm_modulate(x, None, eps, scale, shift)
     return _orig_rms_adaln(x, scale, shift, eps)

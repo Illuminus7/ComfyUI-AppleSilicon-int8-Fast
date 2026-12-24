@@ -37,8 +37,8 @@ KNOWN = {
     "comfy.ldm.krea2.model:SingleStreamDiT._forward": {'580d2d15a9e22d1b'},  # 0.49
     "comfy.ldm.krea2.model:LastLayer.forward": {'d81c3d92a429271a'},
     "comfy.ldm.minimax.model:_mod_scale_shift": {'063a0643a921f841'},
-    "comfy.ldm.minimax.model:_mod_gate": {'6764ea5d6f2ac2aa'},
-    "comfy.ldm.minimax.model:DiTBlock.forward": {'ca90247f13b6f25e', 'b1fa4d333c286494'},  # 0.48: MLP chunked above MLP_CHUNK_TOKENS, mirrored
+    "comfy.ldm.minimax.model:_mod_gate": {'6764ea5d6f2ac2aa', '93e12034c9ade6f4'},  # 0.50: clones x in training, where ours defers to it
+    "comfy.ldm.minimax.model:DiTBlock.forward": {'ca90247f13b6f25e', 'b1fa4d333c286494', '62125478f8d6a93b'},  # 0.48: MLP chunked above MLP_CHUNK_TOKENS, mirrored; 0.50: not in training
     "comfy.ldm.minimax.model:MLP.forward": {'a6c5843e11cc93f8'},
     "comfy.ops:_swiglu_eager": {'2b605fc7d2923eba'},
     "comfy.ops:linear_input_act": {'90629ba3f2377d69', 'ceece72af1b2151a', '2895b1598e87b45b'},  # 0.49: quantized weight in another dtype takes linear(); our wrapper defers to it for layers it doesn't own
@@ -58,7 +58,8 @@ KNOWN = {
     "comfy.text_encoders.llama:TransformerBlock.forward": {'6fcc8b75b6a54c00'},  # 0.48
     "comfy.text_encoders.llama:Attention.forward": {'68c849d4e39cccb1'},  # 0.48
     "comfy.text_encoders.llama:MLP.forward": {'a0a4b42a18303292'},  # 0.48
-    "comfy.text_encoders.llama:BaseGenerate.logits": {'2ca767bd65c6fe49'},  # 0.49
+    "comfy.text_encoders.llama:BaseGenerate.logits": {'2ca767bd65c6fe49', '5d30209fffd6fc63'},  # 0.49; 0.50 moves the body to _logits
+    "comfy.text_encoders.llama:BaseGenerate._logits": {'02ebc7377e4c5c0c'},  # 0.50
     "comfy.text_encoders.llama:BaseQwen3.logits": {'9276de558e9c427b'},  # 0.49
 }
 

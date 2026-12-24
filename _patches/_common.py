@@ -101,6 +101,16 @@ def on_first_model_load(fn):
 _PKG = __name__.rpartition(".")[0]
 
 
+def training(*tensors):
+    """True while ComfyUI trains a model, or autograd records one of tensors. The shaders have no
+    backward pass: their output is cut off from the graph (or, in place, changed behind its back),
+    so a replaced function that training can reach has to run the stock one then."""
+    mm = sys.modules.get("comfy.model_management")
+    if mm is not None and getattr(mm, "in_training", False):
+        return True
+    return torch.is_grad_enabled() and any(isinstance(t, torch.Tensor) and t.requires_grad for t in tensors)
+
+
 def _sweep(pairs=None):
     target_pairs = _rebinds if pairs is None else pairs
     for mod in list(sys.modules.values()):

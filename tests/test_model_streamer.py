@@ -13,6 +13,7 @@ import os
 import struct
 import sys
 import tempfile
+import threading
 import types
 import weakref
 
@@ -360,6 +361,33 @@ def test_disk_io_header_meta_pread_and_row_gather():
             assert torch.equal(pool.read_embedding_rows(ds_emb, idx), torch.nn.functional.embedding(idx, embed_tbl))
         finally:
             pool.close()
+
+
+def test_failed_read_batch_drains_other_writers(monkeypatch):
+    """After read_batch raises, the caller may immediately reuse the destination."""
+    from _patches.model_streamer import disk_io
+
+    pool = disk_io.DirectFilePool(nocache=False)
+    started, finished = threading.Event(), threading.Event()
+    release = threading.Event()
+
+    def fake_read(fd, ptr, nbytes, offset):
+        if offset == 0:
+            assert started.wait(5)
+            raise OSError("synthetic read failure")
+        started.set()
+        release.wait(0.1)
+        finished.set()
+
+    monkeypatch.setattr(pool, "get_fd", lambda path: 1)
+    monkeypatch.setattr(disk_io, "pread_into_ptr", fake_read)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        try:
+            with pytest.raises(OSError, match="synthetic read failure"):
+                pool.read_batch([("fake", 0, 0, 2)], executor, chunk_bytes=1)
+            assert finished.is_set()
+        finally:
+            release.set()
 
 
 def test_disk_io_multithreaded_chunked_unaligned_pread():
@@ -1280,6 +1308,61 @@ def _toy_streaming_patcher(tmpdir, device, cfg):
         stream_config=cfg,
     )
     return ref, stream_model, engine, patcher, num_blocks
+
+
+@requires_mps
+@pytest.mark.parametrize("cap_blocks", [0, 2])
+def test_mps_repeated_load_honors_resident_cap(tmp_path, cap_blocks):
+    _import_comfy()
+    import comfy.model_management as mm
+    from _patches.model_streamer import streamer
+
+    device = torch.device("mps")
+    cfg = streamer.StreamConfig(unload_other_models=False)
+    _, _, engine, patcher, _ = _toy_streaming_patcher(tmp_path, device, cfg)
+    try:
+        engine._plan_groups(device)
+        block = engine.all_groups[0].device_bytes
+        cfg.resident_cache_gb = cap_blocks * block / _GIB
+        for _ in range(2):
+            mm.load_models_gpu([patcher])
+            assert len(engine._resident_groups) == cap_blocks
+        if cap_blocks:
+            patcher.partially_unload(patcher.offload_device, memory_to_free=block)
+            assert patcher.partially_load(device, extra_memory=3 * block) == block
+            assert len(engine._resident_groups) == cap_blocks
+    finally:
+        mm.unload_all_models()
+        engine.shutdown()
+
+
+def test_patched_embedding_residency_is_per_activation(tmp_path):
+    _import_comfy()
+    from _patches.model_streamer import disk_io, streamer
+
+    device = torch.device("cpu")
+    model = nn.Embedding(8193, 256)  # just above the 8 MiB row-gather threshold
+    original = model.weight.detach()
+    path = str(tmp_path / "embedding.safetensors")
+    _write_safetensors(path, {"weight": original})
+    pool = disk_io.DirectFilePool(nocache=False)
+    sd, _, _ = disk_io.load_meta_state_dict(path, pool)
+    slices = streamer.snapshot_disk_slices(sd)
+    model.load_state_dict(sd, assign=True)
+    bindings = streamer.collect_disk_bindings(model, slices)
+    engine = streamer.StreamingEngine(model, bindings, pool, streamer.StreamConfig())
+    patches = {"weight": [(1.0, (torch.ones_like(original),), 1.0, None, None)]}
+    ids = torch.tensor([1, 3, 1])
+    try:
+        for active in (True, True, False):
+            engine.activate(device, patches=patches if active else {})
+            assert engine.resident_bytes() == (original.nbytes if active else 0)
+            assert model.weight.is_meta == (not active)
+            torch.testing.assert_close(model(ids), original[ids] + float(active))
+            engine.deactivate()
+            assert model.weight.is_meta
+    finally:
+        engine.shutdown()
 
 
 @requires_mps

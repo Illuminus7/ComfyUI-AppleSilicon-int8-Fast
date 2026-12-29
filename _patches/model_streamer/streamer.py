@@ -1370,6 +1370,14 @@ class StreamingEngine:
             arena_live = self._arena is not None and self._arena.allocated_bytes() > 0
             arena_reserve = 0 if arena_live else self.estimated_arena_bytes()
             limit = None if max_bytes is None or max_bytes <= 0 else int(max_bytes)
+            # A later partial load must respect the same block cap as activate().
+            cap_gb = self._resident_gb()
+            if cap_gb >= 0:
+                used = sum(g.device_bytes for g in self._resident_groups if g.is_resident)
+                remaining = int(cap_gb * (1024 ** 3)) - used
+                if remaining <= 0:
+                    return 0
+                limit = remaining if limit is None else min(limit, remaining)
             pinned = 0
             promoted = 0
             for grp in candidates:
@@ -1396,15 +1404,11 @@ class StreamingEngine:
     def _install_row_gather_embeddings(self, device: torch.device, direct: set[int] = frozenset()) -> None:
         for binding in self.row_gather_embeddings:
             mod = binding.module
-            if id(binding) in direct:
+            # Both cases require a full table only for this activation.
+            if id(binding) in direct or binding.full_key in self._patches:
                 self._plan_binding(binding, device)
                 binding.bind_tensor(self._materialize_binding_standalone(binding, device))
                 self._direct_resident.append(binding)
-                continue
-            if binding.full_key in self._patches:
-                tensor = self._materialize_binding_standalone(binding, device)
-                binding.bind_tensor(tensor)
-                self.core_resident_bindings.append(binding)
                 continue
 
             orig_forward = mod.forward

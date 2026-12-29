@@ -12,6 +12,7 @@ import sys
 
 import torch
 from . import _caps, _env
+from ._common import training
 
 TAG = "[AppleSilicon-int8-Fast/int8_kernel]"
 
@@ -1408,6 +1409,8 @@ def _kernel_params(self, input):
 
     if not isinstance(input, torch.Tensor) or input.device.type != "mps":
         return None
+    if training(input, w, getattr(self, "bias", None)):
+        return None
     if isinstance(input, QuantizedTensor) or input.dtype not in _SUFFIX:
         return None
     if input.numel() == 0 or input.shape[-1] % 256:
@@ -1637,6 +1640,8 @@ def install():
                                   orig_forward, TAG)
 
                 def forward(self, input, *args, **kwargs):
+                    if training(input, getattr(self, "weight", None), getattr(self, "bias", None)):
+                        return orig_forward(self, input, *args, **kwargs)
                     if _dequant_enabled():
                         _maybe_dequant_weight(self, input)
                     res = _try_int8_kernel_forward(self, input)
@@ -1671,17 +1676,15 @@ def install():
         if orig_lia is not None and not getattr(orig_lia, "_asfp8_deq_wrapped", False):
             from . import _upstream
             _upstream.matches("comfy.ops:linear_input_act", orig_lia, TAG)
-            try:
-                import comfy.model_management as _mm
-            except Exception:
-                _mm = None
             _ia_weight_ctx = getattr(ops, "_input_act_weight", None)
 
             def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
                                  residual=None, residual_scale=None):
+                if training(x, act_weight, getattr(linear, "weight", None), getattr(linear, "bias", None)):
+                    return orig_lia(linear, x, input_act, act_weight, act_eps, residual, residual_scale)
                 if _dequant_enabled():
                     _maybe_dequant_weight(linear, x)
-                if not (_mm is not None and getattr(_mm, "in_training", False)) and _kernel_owns(linear, x):
+                if _kernel_owns(linear, x):
                     if (input_act in ("gelu_tanh", "swiglu", "situ", "rms_norm") and _lib is not None
                             and x.dtype in _ACT_SUFFIX and x.numel() > 0 and fused_ok()):
                         halves = input_act in ("swiglu", "situ")

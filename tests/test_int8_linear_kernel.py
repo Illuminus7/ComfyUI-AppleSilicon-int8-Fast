@@ -64,6 +64,33 @@ def test_install_noop_when_not_capable(monkeypatch):
 
 
 @requires_mps
+def test_int8_linear_preserves_autograd(monkeypatch):
+    """The Metal forward has no backward. Keep ComfyUI's forward for training."""
+    import sys
+    import types
+
+    ops = _stub_comfy_ops(monkeypatch)
+    mm = types.SimpleNamespace(in_training=False)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", mm)
+    monkeypatch.setattr(patch, "_installed", False)
+    monkeypatch.setattr(patch, "_dequant_enabled", lambda: False)
+    monkeypatch.setattr(patch, "_int8_ready", lambda: True)
+    monkeypatch.setattr(patch, "_int8_linear_kernel", lambda x, *args: x.detach())
+    monkeypatch.setenv("ASFP8_INT8_EXT", "1")
+    patch.install()
+    layer = ops.mixed_precision_ops().Linear()
+    layer.weight, layer.bias = _qweight(), None
+    x = torch.randn(8, 256, dtype=torch.bfloat16, device="mps", requires_grad=True)
+    # The stub's original forward is the identity, so its input gradient is one.
+    assert patch._kernel_params(layer, x) is None
+    assert torch.equal(torch.autograd.grad(layer.forward(x).sum(), x)[0], torch.ones_like(x))
+    with torch.inference_mode():
+        assert patch._kernel_params(layer, x) is not None
+    mm.in_training = True
+    assert patch._kernel_params(layer, x.detach()) is None
+
+
+@requires_mps
 def test_shader_compiles_on_first_eligible_forward_only(monkeypatch):
     """install() never compiles; the first int8 layer does, once, and a plain layer never."""
     calls = []

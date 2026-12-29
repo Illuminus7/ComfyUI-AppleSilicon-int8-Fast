@@ -16,7 +16,7 @@ import os
 import struct
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 import torch
@@ -286,12 +286,17 @@ class DirectFilePool:
                 fd, offset, dst_ptr, nbytes = tasks[0]
                 pread_into_ptr(fd, dst_ptr, nbytes, offset)
             else:
-                futures = [
-                    executor.submit(pread_into_ptr, fd, dst_ptr, nbytes, offset)
-                    for fd, offset, dst_ptr, nbytes in tasks
-                ]
-                for fut in futures:
-                    fut.result()
+                futures = []
+                try:
+                    for fd, offset, dst_ptr, nbytes in tasks:
+                        futures.append(executor.submit(pread_into_ptr, fd, dst_ptr, nbytes, offset))
+                    for fut in futures:
+                        fut.result()
+                except BaseException:
+                    # The caller owns the raw pointers and may reuse them as soon as we exit.
+                    # Drain all submitted reads, including after a partial submission failure.
+                    wait(futures)
+                    raise
 
         if self.nocache and _LIBC_FADVISE is not None:
             for fd, offset, _dst_ptr, nbytes in coalesced:
